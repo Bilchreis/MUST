@@ -184,11 +184,11 @@ jobs:
           repository: SampleEnvironment/frappy
           ref: f3eacc28b84cd00acbcfb72799f3c37394e46f00
           path: frappy
-      # the code of SampleEnvironment/secop-checker#1 (branch "work")
+      # the merge of SampleEnvironment/secop-checker#1 into master
       - uses: actions/checkout@v7
         with:
           repository: SampleEnvironment/secop-checker
-          ref: 895648c067b2ed5e1aa476b79678c300cbb5267f
+          ref: 995f5582a08929235bc8e250eebe3866aba1d086
           path: secop-checker
       - run: pip install pyyaml requests rich
       - name: start the example node

@@ -27,13 +27,12 @@ use tokio::process::Command;
 pub const COMMAND_VAR: &str = "MUST_SECOP_CHECK";
 
 /// The checker command when [`COMMAND_VAR`] is not set: a pinned commit of the checker's
-/// `work` branch (the one with the JSON output), run with `uvx`. A pinned commit is
-/// reproducible, and once `uvx` has it cached the check works offline.
-// TODO: switch to the checker's main branch (or a release) once it has the JSON output
+/// `master` branch, run with `uvx`. A pinned commit is reproducible, and once `uvx` has
+/// it cached the check works offline.
 pub const DEFAULT_COMMAND: &[&str] = &[
     "uvx",
     "--from",
-    "git+https://github.com/SampleEnvironment/secop-checker@895648c067b2ed5e1aa476b79678c300cbb5267f",
+    "git+https://github.com/SampleEnvironment/secop-checker@995f5582a08929235bc8e250eebe3866aba1d086",
     "secop-check",
 ];
 

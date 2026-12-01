@@ -111,6 +111,6 @@ command, the section says the check could not run.
 |---|---|
 | `MUST_TUI` | path of `must-tui` (or the folder holding it), for programs that open the TUI; `0` turns opening it off (e.g. on unattended machines whose programs set `bGUI`) |
 | `MUST_TUI_TERMINAL` | Linux: terminal command to open the TUI in; the TUI's command line is appended, e.g. `alacritty -e` |
-| `MUST_SECOP_CHECK` | the [SECoP checker](#secop-check) command, split at spaces; default `uvx --from git+https://github.com/SampleEnvironment/secop-checker@895648c067b2ed5e1aa476b79678c300cbb5267f secop-check` (a pinned commit of the checker's `work` branch) |
+| `MUST_SECOP_CHECK` | the [SECoP checker](#secop-check) command, split at spaces; default `uvx --from git+https://github.com/SampleEnvironment/secop-checker@995f5582a08929235bc8e250eebe3866aba1d086 secop-check` (a pinned commit of the checker's `master` branch) |
 | `NO_COLOR` | no colors |
 | `MUST_MONITOR_DIR` | registry directory of the monitoring endpoints (see [monitoring-protocol.md](monitoring-protocol.md)) |
