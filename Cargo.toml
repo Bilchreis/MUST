@@ -16,11 +16,11 @@ must-monitor = { path = "crates/must-monitor" }
 must-server = { path = "crates/must-server" }
 must-types = { path = "crates/must-types" }
 async-trait = "0.1"
-base64 = "0.22"
+base64 = "0.23"
 cc = "1"
 fastrand = "2"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
-if-addrs = "0.15"
+if-addrs = "0.16"
 indexmap = "2"
 jiff = "1"
 libloading = "0.9"
