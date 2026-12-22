@@ -1,0 +1,23 @@
+# Design
+
+## Context
+
+The cache omits constants, queued work can outlive a limit update and f64 comparisons collapse adjacent large integers.
+
+## Goals / Non-Goals
+
+Enforce known limits on change and parameter check, including at handler dispatch. Compare transported integers exactly.
+
+Preserve unseeded polling hosts, the public Rust DynLimits fields and the C ABI. A stricter policy for unavailable bounds requires a separate compatibility decision.
+
+## Decisions
+
+Resolve constant postfix parameters from the model. Read all remaining bounds under one cache guard per validation and release before any await. Validate the typed value again at actor entry. Apply existing writable and checkable checks first.
+
+Polling C modules run concurrently and skip startup reads. A host may never publish a bound. Keep the existing fallback for missing or failed readings. Hosts must enforce hardware interlocks and coordinate in-flight changes, including between dispatch and getStoredCommand. No serialization or automatic hardware read is introduced.
+
+Keep the public f64 DynLimits interface for callers with floating bounds. Add an exact typed validation path for integer and scaled postfix values including tuple endpoints. Compare static bounds as i64 and avoid rounding the integer operand even on the legacy path. Preserve report decoding.
+
+## Risks / Trade-offs
+
+An unavailable bound offers no protection. Document the gap and test recovery. Rechecking cannot order concurrent handlers or undo a dispatched operation.
