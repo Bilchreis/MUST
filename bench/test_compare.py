@@ -102,10 +102,28 @@ class Compare(unittest.TestCase):
         only = [s for s in samples([1.0] * 5, [1.0] * 5) if s["side"] == "candidate"]
         why = {"baseline": "commit 'v9' not found"}
         self.assertEqual(self.unpaired(only, why), "no baseline: commit 'v9' not found")
-        self.assertTrue(compare.candidate_usable(only, why))
+        self.assertTrue(compare.candidate_usable(only, PAIRS, why))
+
+        # a failing candidate is named too
+        failed = only[1:]
+        failed[0] = failed[0] | {"valid": False, "problem": "it ended"}
+        reason = "no baseline: commit 'v9' not found; candidate run 1: it ended"
+        self.assertEqual(self.unpaired(failed, why), reason)
+        self.assertFalse(compare.candidate_usable(failed, PAIRS, why))
+
+    def test_failing_baseline(self):
+        failed = [
+            s | {"valid": False, "problem": "ABI mismatch"} if s["side"] == "baseline" else s
+            for s in samples([1.0] * 5, [1.0] * 5)
+        ]
+        self.assertEqual(self.unpaired(failed), "baseline run 1: ABI mismatch")
+        self.assertTrue(compare.candidate_usable(failed, PAIRS, {}))
 
     def test_missing_candidate(self):
-        self.assertFalse(compare.candidate_usable([], {"candidate": "does not build"}))
+        why = {"candidate": "does not build"}
+        self.assertFalse(compare.candidate_usable([], PAIRS, why))
+        self.assertFalse(compare.candidate_usable([], PAIRS, {}))
+        self.assertIn("no candidate: does not build", self.unpaired([], why))
 
     def test_incompatible_samples(self):
         for change, reason in (
@@ -123,7 +141,8 @@ class Compare(unittest.TestCase):
             changed[i] = changed[i] | change
             with self.subTest(reason):
                 self.assertIn(reason, self.unpaired(changed))
-                self.assertEqual(compare.candidate_usable(changed, {}), "valid" not in change)
+                usable = compare.candidate_usable(changed, PAIRS, {})
+                self.assertEqual(usable, "valid" not in change)
 
     def test_too_few_samples(self):
         self.assertEqual(self.unpaired(samples([1.0] * 5, [1.0] * 4)), "4 of 5 candidate samples")
@@ -136,6 +155,21 @@ class Revisions(unittest.TestCase):
             self.assertIsNone(compare.resolve(ref), ref)
 
 
+class Report(unittest.TestCase):
+    def test_unusable_candidate_still_gets_a_report(self):
+        with tempfile.TemporaryDirectory() as out:
+            other = Path(out) / "logs" / "other.log"
+            other.parent.mkdir()
+            other.write_text("not ours")
+            command = ["./compare.py", "--candidate=no-such-ref", f"--out={out}"]
+            done = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(done.returncode, 1, done.stderr)
+            text = (Path(out) / "report.md").read_text()
+            self.assertIn("no candidate: commit 'no-such-ref' not found", text)
+            self.assertTrue((Path(out) / "report.json").exists())
+            self.assertEqual(other.read_text(), "not ours")
+
+
 class Host(unittest.TestCase):
     """What happens with a bench_host that does not serve."""
 
@@ -145,7 +179,7 @@ class Host(unittest.TestCase):
             host.write_text(f"#!/bin/sh\n{script}\n")
             host.chmod(0o755)
             library = Path(scratch) / compare.LIBRARY
-            return compare.measure(host, Path("true"), library, ["fanout", "ADDR"],
+            return compare.measure(host, Path("true"), library, (0, ["fanout", "ADDR"]),
                                    Path(scratch) / "log")
 
     def test_abi_mismatch(self):

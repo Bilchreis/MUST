@@ -40,20 +40,26 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: compare
+      # none: the report says that there is nothing to compare with
+      - name: find the latest release
+        id: release
+        if: inputs.baseline == ''
         env:
           GH_TOKEN: ${{ github.token }}
-          BASELINE: ${{ inputs.baseline }}
+        run: |
+          if tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name); then
+            echo "ref=refs/tags/$tag" >> "$GITHUB_OUTPUT"
+          fi
+      - name: compare
+        env:
+          BASELINE: ${{ inputs.baseline || steps.release.outputs.ref }}
           CANDIDATE: ${{ inputs.candidate || github.sha }}
         run: |
-          # without a release the report says that there is nothing to compare with
-          if [ -z "$BASELINE" ]; then
-            BASELINE=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name) || BASELINE=
-          fi
-          for ref in BASELINE CANDIDATE; do
-            # a branch that is not checked out
-            if [ -n "${!ref}" ] && git rev-parse --verify --quiet --end-of-options "origin/${!ref}^{commit}" > /dev/null; then
-              declare "$ref=origin/${!ref}"
+          for name in BASELINE CANDIDATE; do
+            # only the branch of this run is checked out, the others are at origin
+            ref=${!name}
+            if [ -n "$ref" ] && ! git rev-parse --verify --quiet --end-of-options "$ref^{commit}" > /dev/null; then
+              declare "$name=origin/$ref"
             fi
           done
           bench/compare.py --baseline="$BASELINE" --candidate="$CANDIDATE" --out=report

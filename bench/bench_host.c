@@ -19,10 +19,12 @@
      pushmj PORT SECONDS            the same with SECoP_S_updateParameter2 and transport
                                     JSON made once
      pushmx PORT SECONDS            the same with SECoP_S_updateParameterMatrix
-     stream PORT RATE               callback mode with a value for m:image; runs until
-                                    killed. A change of m:w to N pushes 1..N to m:value, RATE
-                                    per second, a change to -N pushes them at once; each
-                                    push has the time of the call as its timestamp
+     stream PORT RATE IMAGES        callback mode with IMAGES matrices images:i0... of 1 MiB,
+                                    which have values from the start; runs until killed. A
+                                    change of m:w to N pushes 1..N to m:value, RATE per
+                                    second, a change to -N pushes them at once; then 0
+                                    follows. Each push has the time of the call as its
+                                    timestamp
 
    BENCH_POLL=<seconds> sets the module property pollinterval (0: nothing polled). */
 
@@ -49,12 +51,19 @@ static double now_s(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-static void sleep_ms(int ms)
+static void sleep_s(double s)
 {
     struct timespec ts;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    if (s <= 0.0)
+        return;
+    ts.tv_sec = (time_t)s;
+    ts.tv_nsec = (long)((s - (double)ts.tv_sec) * 1e9);
     nanosleep(&ts, NULL);
+}
+
+static void sleep_ms(int ms)
+{
+    sleep_s(ms / 1000.0);
 }
 
 /* getter of the double parameters: always 1.5 */
@@ -105,7 +114,31 @@ static void add_parameter(const char* name, SECoP_S_getsetFunction getter, const
     SECoP_S_addPropertyJSON("datainfo", datainfo, "bench");
 }
 
-static void build_with(int callbacks, unsigned short port, SECoP_S_getsetFunction setter)
+/* adds the matrices of stream mode */
+static void add_images(int count)
+{
+    static float image[MATRIX_SIDE * MATRIX_SIDE];
+    const unsigned int len[2] = {MATRIX_SIDE, MATRIX_SIDE};
+    char name[32];
+    int i;
+    for (i = 0; i < MATRIX_SIDE * MATRIX_SIDE; i++)
+        image[i] = (float)i;
+    SECoP_S_addModule("images", "bench");
+    SECoP_S_addPropertyString("description", "large values", "bench");
+    SECoP_S_addPropertyJSON("interface_classes", "[]", "bench");
+    for (i = 0; i < count; i++) {
+        snprintf(name, sizeof name, "i%d", i);
+        add_parameter(name, keep, MATRIX_DATAINFO);
+        snprintf(name, sizeof name, "bench:images:i%d", i);
+        if (SECoP_S_updateParameterMatrix(name, len, 2, image, (int)sizeof image, 0.0) != SECoP_S_SUCCESS) {
+            fprintf(stderr, "the value of %s failed\n", name);
+            exit(1);
+        }
+    }
+}
+
+/* with `streaming`, for stream mode: its setter of m:w, and `images` matrices */
+static void build_with(int callbacks, unsigned short port, int streaming, int images)
 {
     char name[16];
     const char* poll = getenv("BENCH_POLL");
@@ -128,9 +161,11 @@ static void build_with(int callbacks, unsigned short port, SECoP_S_getsetFunctio
     SECoP_S_updateParameter2("bench:m:status", "[100,\"\"]", -1, NULL, 0, 0.0);
     if (g_matrix)
         add_parameter("image", keep, MATRIX_DATAINFO);
-    SECoP_S_addWritableParameter("w", get_double, setter, "bench");
+    SECoP_S_addWritableParameter("w", get_double, streaming ? request_stream : keep, "bench");
     SECoP_S_addPropertyString("description", "writable", "bench");
     SECoP_S_addPropertyJSON("datainfo", "{\"type\":\"double\"}", "bench");
+    if (images > 0)
+        add_images(images);
     i = SECoP_S_nodeComplete("bench");
     if (i < 0) {
         fprintf(stderr, "SECoP_S_nodeComplete: %d\n", i);
@@ -142,7 +177,7 @@ static void build_with(int callbacks, unsigned short port, SECoP_S_getsetFunctio
 
 static void build(int callbacks, unsigned short port)
 {
-    build_with(callbacks, port, keep);
+    build_with(callbacks, port, 0, 0);
 }
 
 /* fetches and answers one request; returns 0 when there was none */
@@ -282,34 +317,33 @@ static double unix_time(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
+static void push_value(int value)
+{
+    char text[32];
+    int size = snprintf(text, sizeof text, "%d", value);
+    if (SECoP_S_updateParameter2("bench:m:value", text, size, NULL, 0, unix_time()) != SECoP_S_SUCCESS) {
+        fprintf(stderr, "push of %d failed\n", value);
+        exit(1);
+    }
+}
+
 /* serves clients, and pushes values when a client asks for them */
 static void stream_loop(double rate)
 {
-    static float image[MATRIX_SIDE * MATRIX_SIDE];
-    const unsigned int len[2] = {MATRIX_SIDE, MATRIX_SIDE};
-    int i;
-    for (i = 0; i < MATRIX_SIDE * MATRIX_SIDE; i++)
-        image[i] = (float)i;
-    if (SECoP_S_updateParameterMatrix("bench:m:image", len, 2, image, (int)sizeof image, 0.0) != SECoP_S_SUCCESS) {
-        fprintf(stderr, "the first value of m:image failed\n");
-        exit(1);
-    }
     for (;;) {
         int count = __atomic_exchange_n(&g_stream, 0, __ATOMIC_ACQ_REL);
         int paced = count > 0;
         double start = now_s();
+        int i;
         if (count < 0)
             count = -count;
         for (i = 1; i <= count; i++) {
-            char text[32];
-            int size = snprintf(text, sizeof text, "%d", i);
-            while (paced && now_s() - start < (double)i / rate)
-                sleep_ms(1);
-            if (SECoP_S_updateParameter2("bench:m:value", text, size, NULL, 0, unix_time()) != SECoP_S_SUCCESS) {
-                fprintf(stderr, "push %d failed\n", i);
-                exit(1);
-            }
+            if (paced)
+                sleep_s(start + (double)i / rate - now_s());
+            push_value(i);
         }
+        if (count > 0)
+            push_value(0);
         sleep_ms(1);
     }
 }
@@ -335,8 +369,7 @@ int main(int argc, char** argv)
             fprintf(stderr, "RATE must be positive\n");
             return 2;
         }
-        g_matrix = 1;
-        build_with(1, port, request_stream);
+        build_with(1, port, 1, argc > 4 ? atoi(argv[4]) : 0);
         stream_loop(rate);
     } else if (strncmp(argv[1], "pushm", 5) == 0) {
         const char* m = argv[1] + 5;

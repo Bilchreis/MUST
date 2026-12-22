@@ -2,8 +2,9 @@
 
 //! The scalability workloads that `bench/compare.py` runs against two versions of the
 //! library, for `bench_host stream`. Each prints one JSON object. A run counts only if
-//! everything was delivered; it always ends within its deadline.
+//! everything was delivered, once; it always ends within its deadline.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -16,6 +17,8 @@ use tokio::task::JoinSet;
 const GRACE: Duration = Duration::from_secs(20);
 /// A ping answered later than this counts as timed out.
 const PING_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long the node may take to read its parameters for the first time.
+const FIRST_VALUES: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// The receive buffer of a client that does not read.
 const STALLED_BUFFER: u32 = 4096;
 
@@ -53,6 +56,8 @@ struct Received {
 /// `subscribers` clients get `paced` values at the host's rate, for the latency, then
 /// `burst` values at once, for the throughput.
 pub async fn fanout(addr: &str, subscribers: usize, paced: u32, burst: u32) -> Result<Value> {
+    let mut control = Client::connect(addr).await?;
+    control.ready().await?;
     let mut clients = Vec::new();
     for _ in 0..subscribers {
         let mut client = Client::connect(addr).await?;
@@ -60,7 +65,6 @@ pub async fn fanout(addr: &str, subscribers: usize, paced: u32, burst: u32) -> R
         client.until("active").await?;
         clients.push(client);
     }
-    let mut control = Client::connect(addr).await?;
 
     let (back, received, _) = stream(clients, &mut control, i64::from(paced), paced).await?;
     let mut latencies: Vec<f64> = Vec::new();
@@ -113,10 +117,12 @@ async fn stream(
 }
 
 /// For `duration`, one client sends a ping every millisecond, or once the last one is
-/// answered. Meanwhile `stalled` clients activate, one after the other, and do not read.
-/// Then they read, and must get everything.
+/// answered if that takes longer. Meanwhile `stalled` clients activate, one after the
+/// other, and do not read. Then they read, and must get every parameter once, the matrices
+/// complete.
 pub async fn stalled(addr: &str, stalled: usize, duration: Duration) -> Result<Value> {
     let mut ping = Client::connect(addr).await?;
+    let expected = ping.ready().await?;
     let start = tokio::time::Instant::now();
     let end = start + duration;
     let joining = async {
@@ -133,7 +139,9 @@ pub async fn stalled(addr: &str, stalled: usize, duration: Duration) -> Result<V
     };
     let pinging = async {
         let (mut latencies, mut timeouts) = (Vec::new(), 0);
-        while tokio::time::Instant::now() < end {
+        let mut next = tokio::time::interval(Duration::from_millis(1));
+        next.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        while next.tick().await < end {
             let sent = Instant::now();
             let n = latencies.len();
             ping.send(&format!("ping {n}")).await?;
@@ -141,28 +149,55 @@ pub async fn stalled(addr: &str, stalled: usize, duration: Duration) -> Result<V
             let latency = sent.elapsed();
             timeouts += usize::from(latency > PING_TIMEOUT);
             latencies.push(latency.as_secs_f64() * 1e3);
-            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         Ok((latencies, timeouts))
     };
     let (clients, (mut latencies, timeouts)) = tokio::try_join!(joining, pinging)?;
 
-    let (mut bytes, mut lines) = (0, None);
+    let mut bytes = 0;
     for mut client in clients {
-        let (n, size) = client.until("active").await?;
-        // the snapshots are of the same parameters, so none is cut
-        if *lines.get_or_insert(n) != n {
-            return Err(format!("snapshots of {n} and {lines:?} lines"));
-        }
-        bytes += size;
+        bytes += client.snapshot(&expected).await?;
     }
     Ok(json!({
-        "delivered": lines.unwrap_or(0) * stalled,
+        "delivered": expected.len() * stalled,
         "payload_bytes": bytes,
         "timeouts": timeouts,
         "latency_ms": percentiles(&mut latencies),
         "throughput_per_s": null,
     }))
+}
+
+/// The parameters of a node by specifier, with the size of a matrix.
+type Parameters = BTreeMap<String, Option<Vec<u64>>>;
+
+/// The parameters in a structure report that an activation reports: all but constants.
+fn parameters(description: &Value) -> Option<Parameters> {
+    let mut found = Parameters::new();
+    for (module, m) in description["modules"].as_object()? {
+        for (name, accessible) in m["accessibles"].as_object()? {
+            let info = &accessible["datainfo"];
+            if info["type"] == "command" || accessible.get("constant").is_some() {
+                continue;
+            }
+            let size = info["maxlen"]
+                .as_array()
+                .filter(|_| info["type"] == "matrix");
+            let size = size.map(|s| s.iter().filter_map(Value::as_u64).collect());
+            found.insert(format!("{module}:{name}"), size);
+        }
+    }
+    Some(found)
+}
+
+/// Checks that a report has a complete `<f4` matrix of this size.
+fn is_matrix(report: &str, size: &[u64]) -> bool {
+    let Ok(report) = serde_json::from_str::<Value>(report) else {
+        return false;
+    };
+    let matrix = &report[0];
+    let bytes = size.iter().product::<u64>() * 4;
+    let blob = matrix["blob"].as_str().map(|b| b.len() as u64);
+    matrix["len"] == json!(size) && blob == Some(bytes.div_ceil(3) * 4)
 }
 
 /// A connection that fails when the node closes it.
@@ -215,16 +250,75 @@ impl Client {
         next_line(&mut self.reader, &mut self.line).await
     }
 
-    /// Reads until a line starting with `reply`; returns how many lines and bytes came. An
-    /// error reply to a request is a failure.
-    async fn until(&mut self, reply: &str) -> Result<(usize, usize)> {
-        let (mut lines, mut bytes) = (0, 0);
+    /// Asks for the node's parameters.
+    async fn parameters(&mut self) -> Result<Parameters> {
+        self.send("describe").await?;
+        let line = self.read().await?;
+        line.strip_prefix("describing . ")
+            .and_then(|description| serde_json::from_str(description).ok())
+            .and_then(|description| parameters(&description))
+            .ok_or_else(|| "no structure report".into())
+    }
+
+    /// Waits until all parameters of module `m` have a value, and returns those of the node.
+    /// It reads them once after its start; such an update must not come in between the
+    /// streamed ones. The matrices of `images` have a value from the start, and are left out as they
+    /// would raise the peak memory.
+    async fn ready(&mut self) -> Result<Parameters> {
+        let all = self.parameters().await?;
+        let mut expected = all.clone();
+        expected.retain(|name, _| name.starts_with("m:"));
+        let deadline = Instant::now() + FIRST_VALUES;
+        loop {
+            self.send("activate m").await?;
+            let complete = self.snapshot(&expected).await;
+            self.send("deactivate m").await?;
+            self.until("inactive m").await?;
+            match complete {
+                Ok(_) => return Ok(all),
+                Err(problem) if Instant::now() > deadline => return Err(problem),
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    }
+
+    /// Reads the reports of an activation, which must be the value of each expected
+    /// parameter; returns their bytes.
+    async fn snapshot(&mut self, expected: &Parameters) -> Result<usize> {
+        let mut missing = expected.clone();
+        let mut bytes = 0;
+        let mut problem = None;
         loop {
             let line = self.read().await?;
-            lines += 1;
             bytes += line.len();
+            let mut parts = line.trim_end().splitn(3, ' ');
+            let (action, name) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            if action == "active" {
+                break;
+            }
+            let report = parts.next().unwrap_or("");
+            let complete = match (action, missing.remove(name)) {
+                ("update", Some(Some(size))) => is_matrix(report, &size),
+                ("update", Some(None)) => true,
+                _ => false,
+            };
+            if !complete {
+                let start: String = line.chars().take(80).collect();
+                problem.get_or_insert(format!("unexpected in a snapshot: {start}"));
+            }
+        }
+        if let Some(name) = missing.keys().next() {
+            problem.get_or_insert(format!("snapshot without {name}"));
+        }
+        problem.map_or(Ok(bytes), Err)
+    }
+
+    /// Reads until a line starting with `reply`. An error reply to a request is a failure.
+    async fn until(&mut self, reply: &str) -> Result<()> {
+        loop {
+            let line = self.read().await?;
             if line.starts_with(reply) {
-                return Ok((lines, bytes));
+                return Ok(());
             }
             if line.starts_with("error_") && !line.starts_with("error_update") {
                 return Err(line.trim_end().to_owned());
@@ -232,7 +326,17 @@ impl Client {
         }
     }
 
-    /// Receives the values 1 to `count` of `m:value`.
+    /// The next update of `m:value`, and when it came.
+    async fn value(&mut self) -> Result<(&str, f64)> {
+        loop {
+            // not returned from here, as the borrow checker does not see that it ends
+            if self.read().await?.starts_with("update m:value ") {
+                return Ok((&self.line, unix_time()));
+            }
+        }
+    }
+
+    /// Receives the values 1 to `count` of `m:value`, and the 0 that ends them.
     async fn values(&mut self, count: u32) -> Result<Received> {
         let mut received = Received {
             latencies: Vec::new(),
@@ -240,13 +344,7 @@ impl Client {
             last: Instant::now(),
         };
         for expected in 1..=count {
-            let line = loop {
-                let line = self.read().await?;
-                if line.starts_with("update m:value ") {
-                    break line;
-                }
-            };
-            let now = unix_time();
+            let (line, now) = self.value().await?;
             received.bytes += line.len();
             let (value, pushed) =
                 value_and_time(line).ok_or_else(|| format!("unexpected {line:?}"))?;
@@ -257,7 +355,11 @@ impl Client {
             received.latencies.push((now - pushed) * 1e3);
         }
         received.last = Instant::now();
-        Ok(received)
+        let (line, _) = self.value().await?;
+        match value_and_time(line) {
+            Some((0.0, _)) => Ok(received),
+            _ => Err(format!("more than {count} values: {}", line.trim_end())),
+        }
     }
 }
 
@@ -318,6 +420,16 @@ mod tests {
         None,
         /// Leaves out the value 5.
         Gap,
+        /// Sends the last value twice.
+        Twice,
+        /// Leaves a parameter out of the snapshot.
+        Missing,
+        /// Sends one parameter instead of another in the snapshot.
+        Repeated,
+        /// Has no value for the matrix.
+        NoMatrix,
+        /// Sends a matrix with fewer bytes than it says.
+        Cut,
         /// Closes a subscriber's connection after the value 5.
         Close,
         /// Never sends `active`.
@@ -338,6 +450,32 @@ mod tests {
         addr
     }
 
+    fn description() -> Value {
+        json!({"modules": {"m": {"accessibles": {
+            "image": {"datainfo": {"type": "matrix", "maxlen": [512, 512]}},
+            "value": {"datainfo": {"type": "double"}},
+            "w": {"datainfo": {"type": "double"}},
+            "fixed": {"datainfo": {"type": "double"}, "constant": 1.0},
+            "stop": {"datainfo": {"type": "command"}},
+        }}}})
+    }
+
+    fn snapshot(fault: Fault) -> String {
+        let size = if fault == Fault::Cut { 100 } else { 1_398_104 };
+        let blob = "x".repeat(size);
+        let image = format!("[{{\"len\": [512, 512], \"blob\": \"{blob}\"}}, {{}}]");
+        let image = match fault {
+            Fault::NoMatrix => "error_update m:image [\"ReadFailed\", \"\", {}]\n".into(),
+            _ => format!("update m:image {image}\n"),
+        };
+        let w = match fault {
+            Fault::Missing => "",
+            Fault::Repeated => "update m:value [1.5, {}]\n",
+            _ => "update m:w [1.5, {}]\n",
+        };
+        format!("{image}update m:value [1.5, {{}}]\n{w}active\n")
+    }
+
     async fn serve(
         stream: TcpStream,
         pushes: tokio::sync::broadcast::Sender<i64>,
@@ -354,11 +492,15 @@ mod tests {
                     let (action, rest) = line.split_once(' ').unwrap_or((&line, ""));
                     match action {
                         "ping" => format!("pong {rest} [null, {{}}]\n"),
+                        "describe" => format!("describing . {}\n", description()),
                         "activate" if fault == Fault::Silent => String::new(),
                         "activate" => {
                             active = true;
-                            let big = "x".repeat(1 << 20);
-                            format!("update m:image [\"{big}\", {{}}]\nupdate m:value [1.5, {{}}]\nactive\n")
+                            snapshot(fault).replace("\nactive\n", &format!("\n{line}\n").replace("activate", "active"))
+                        }
+                        "deactivate" => {
+                            active = false;
+                            format!("inactive {rest}\n")
                         }
                         "change" => {
                             let count = rest.split_once(' ')?.1.parse().ok()?;
@@ -373,7 +515,8 @@ mod tests {
                         continue;
                     }
                     let mut text = String::new();
-                    for i in 1..=count.ok()?.abs() {
+                    let count = count.ok()?.abs();
+                    for i in 1..=count {
                         if i == 6 && fault == Fault::Close {
                             writer.write_all(text.as_bytes()).await.ok()?;
                             return None;
@@ -383,7 +526,10 @@ mod tests {
                             text += &format!("update m:value [{i}.0, {{\"t\": {t}}}]\n");
                         }
                     }
-                    text
+                    if fault == Fault::Twice {
+                        text += &format!("update m:value [{count}.0, {{\"t\": 1.0}}]\n");
+                    }
+                    text + "update m:value [0.0, {\"t\": 1.0}]\n"
                 }
             };
             writer.write_all(answer.as_bytes()).await.ok()?;
@@ -404,6 +550,10 @@ mod tests {
     async fn incomplete_delivery_is_a_failure() {
         for (fault, problem) in [
             (Fault::Gap, "value 6 instead of 5"),
+            (
+                Fault::Twice,
+                "more than 20 values: update m:value [20.0, {\"t\": 1.0}]",
+            ),
             (Fault::Close, "the node closed the connection"),
         ] {
             let addr = node(fault).await;
@@ -415,14 +565,34 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn stalled_clients_get_their_snapshot() {
         let addr = node(Fault::None).await;
         let measured = stalled(&addr, 3, Duration::from_millis(200)).await.unwrap();
         assert_eq!(measured["delivered"], 3 * 3);
         assert!(measured["payload_bytes"].as_u64().unwrap() > 3 << 20);
         assert_eq!(measured["timeouts"], 0);
-        assert!(measured["latency_ms"]["samples"].as_u64().unwrap() > 5);
+        // one per millisecond at most
+        let pings = measured["latency_ms"]["samples"].as_u64().unwrap();
+        assert!((6..=201).contains(&pings), "{pings}");
+    }
+
+    #[tokio::test]
+    async fn incomplete_snapshot_is_a_failure() {
+        for (fault, problem) in [
+            (Fault::Missing, "snapshot without m:w"),
+            (Fault::Repeated, "unexpected in a snapshot: update m:value "),
+            (
+                Fault::NoMatrix,
+                "unexpected in a snapshot: error_update m:image ",
+            ),
+            (Fault::Cut, "unexpected in a snapshot: update m:image "),
+        ] {
+            let addr = node(fault).await;
+            let error = stalled(&addr, 1, Duration::from_millis(20)).await;
+            let error = error.unwrap_err();
+            assert!(error.starts_with(problem), "{error}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

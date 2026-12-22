@@ -33,11 +33,12 @@ LIBRARY = "libSHALLserver64.so"
 
 # values per second of the paced part of fanout
 RATE = 1000
-# name: arguments of loadgen after the address
+# name: matrices of 1 MiB that the node has, arguments of loadgen. The matrices of the
+# stalled readers are together more than the sockets of one take.
 WORKLOADS = {
-    "fanout, 1 subscriber": ["fanout", "ADDR", "1", "3000", "50000"],
-    "fanout, 16 subscribers": ["fanout", "ADDR", "16", "3000", "50000"],
-    "8 stalled snapshot readers": ["stalled", "ADDR", "8", "5"],
+    "fanout, 1 subscriber": (0, ["fanout", "ADDR", "1", "3000", "50000"]),
+    "fanout, 16 subscribers": (0, ["fanout", "ADDR", "16", "3000", "50000"]),
+    "8 stalled snapshot readers": (8, ["stalled", "ADDR", "8", "5"]),
 }
 # Each run gets the same settings: nothing polled, no log files, no monitoring.
 SETTINGS = {
@@ -47,6 +48,8 @@ SETTINGS = {
     "MUST_TUI": "0",
     # a function missing in the library shows at the start
     "LD_BIND_NOW": "1",
+    # as the messages about it are looked for
+    "LC_ALL": "C",
 }
 
 # metric: where it is in a sample, unit, whether more is better
@@ -80,15 +83,20 @@ def lookup(sample, path):
     return sample
 
 
-def unpaired_reason(baseline, candidate, pairs):
-    """Why the samples of a workload cannot be compared, or None."""
-    for side, samples in (("baseline", baseline), ("candidate", candidate)):
-        for sample in samples:
-            if not sample["valid"]:
-                return f"{side} run {sample['pair']}: {sample['problem']}"
-        if len(samples) < pairs:
-            return f"{len(samples)} of {pairs} {side} samples"
-    samples = baseline + candidate
+def side_problem(side, samples, pairs, unavailable):
+    """Why the samples of one side are of no use, or None."""
+    if side in unavailable:
+        return f"no {side}: {unavailable[side]}"
+    for sample in samples:
+        if not sample["valid"]:
+            return f"{side} run {sample['pair']}: {sample['problem']}"
+    if len(samples) < pairs:
+        return f"{len(samples)} of {pairs} {side} samples"
+    return None
+
+
+def difference(samples):
+    """Why valid samples cannot be compared with each other, or None."""
     for name, path in (
         ("workload", ("workload",)),
         ("harness", ("harness",)),
@@ -115,19 +123,20 @@ def compare_metric(baseline, candidate, more_is_better):
     }
 
 
+def measured(samples, workload, side):
+    """The samples that count: without the warm-up."""
+    return [
+        s for s in samples if s["name"] == workload and s["side"] == side and not s["warmup"]
+    ]
+
+
 def compare(samples, pairs, unavailable):
     """The comparison of each workload. `unavailable` says why a side has no samples."""
     result = {}
     for workload in WORKLOADS:
-        sides = {
-            side: [
-                s for s in samples
-                if s["name"] == workload and s["side"] == side and not s["warmup"]
-            ]
-            for side in ("baseline", "candidate")
-        }
-        problems = [f"no {side}: {why}" for side, why in unavailable.items()]
-        reason = "; ".join(problems) or unpaired_reason(*sides.values(), pairs)
+        sides = {side: measured(samples, workload, side) for side in ("baseline", "candidate")}
+        problems = [side_problem(side, s, pairs, unavailable) for side, s in sides.items()]
+        reason = "; ".join(p for p in problems if p) or difference(sum(sides.values(), []))
         if reason:
             result[workload] = {"paired": False, "reason": reason}
             continue
@@ -140,9 +149,10 @@ def compare(samples, pairs, unavailable):
     return result
 
 
-def candidate_usable(samples, unavailable):
-    return "candidate" not in unavailable and all(
-        s["valid"] for s in samples if s["side"] == "candidate" and not s["warmup"]
+def candidate_usable(samples, pairs, unavailable):
+    return not any(
+        side_problem("candidate", measured(samples, w, "candidate"), pairs, unavailable)
+        for w in WORKLOADS
     )
 
 
@@ -217,8 +227,9 @@ def digest(path):
 def logged(log, *command, **options):
     """Runs a command with its output in a file; returns whether it succeeded."""
     print("+", *command, file=sys.stderr, flush=True)
+    environ = os.environ | {"LC_ALL": "C"}
     with log.open("ab") as out:
-        done = subprocess.run(command, stdout=out, stderr=out, check=False, **options)
+        done = subprocess.run(command, stdout=out, stderr=out, check=False, env=environ, **options)
     return done.returncode == 0
 
 
@@ -242,7 +253,8 @@ def build_library(sha, log):
 
 
 def build_harness(libraries, log):
-    """Builds bench_host and loadgen from this checkout; returns their paths."""
+    """Builds bench_host and loadgen from this checkout; returns their paths. The reason if
+    that fails is that the libraries lack functions, or an error in the programs."""
     host = TARGET / "compare_host"
     # which library it is linked with makes no difference, but it must have all functions
     for library in libraries:
@@ -253,13 +265,17 @@ def build_harness(libraries, log):
         ):
             break
     else:
-        sys.exit(f"bench_host does not build, see {log}")
+        text = log.read_text(errors="replace")
+        missing = sorted(set(re.findall(r"undefined reference to `(\w+)'", text)))
+        if missing:
+            raise Unavailable(f"ABI mismatch: the library has no {', '.join(missing)}")
+        raise Unavailable(f"bench_host does not build, see {log.name}")
     manifest = BENCH / "loadgen" / "Cargo.toml"
     if not logged(
         log, "cargo", "build", "--locked", "--release", "--manifest-path", str(manifest),
         "--target-dir", str(TARGET / "loadgen"),
     ):
-        sys.exit(f"loadgen does not build, see {log}")
+        raise Unavailable(f"loadgen does not build, see {log.name}")
     return host, TARGET / "loadgen" / "release" / "loadgen"
 
 
@@ -302,11 +318,14 @@ def peak_rss_kib(pid):
 def measure(host, loadgen, library, workload, log):
     """Runs one workload with one library in new processes; returns the sample."""
     port = free_port()
-    serve = [str(host), "stream", str(port), str(RATE)]
-    load = [str(loadgen), *(a.replace("ADDR", f"127.0.0.1:{port}") for a in workload)]
+    images, arguments = workload
+    serve = [str(host), "stream", str(port), str(RATE), str(images)]
+    load = [str(loadgen), *(a.replace("ADDR", f"127.0.0.1:{port}") for a in arguments)]
     sample = {"commands": [serve, load], "library": str(library), "valid": False}
     environment = os.environ | SETTINGS | {"LD_LIBRARY_PATH": str(library.parent)}
-    with log.open("w") as out:
+    # both programs append to it
+    log.write_text("")
+    with log.open("a") as out:
         process = subprocess.Popen(
             serve, env=environment, stdin=subprocess.DEVNULL, stdout=out, stderr=out
         )
@@ -318,9 +337,11 @@ def measure(host, loadgen, library, workload, log):
         if loaded != str(library.resolve()):
             return sample | {"problem": f"bench_host loaded {loaded}"}
         # loadgen has its own deadline; this one is for when that fails
-        done = subprocess.run(load, capture_output=True, text=True, timeout=120, check=False)
         with log.open("a") as out:
-            out.write(done.stdout + done.stderr)
+            done = subprocess.run(
+                load, stdout=subprocess.PIPE, stderr=out, text=True, timeout=120, check=False
+            )
+            out.write(done.stdout)
         if process.poll() is not None:
             return sample | {"problem": f"bench_host ended with exit code {process.returncode}"}
         return sample | json.loads(done.stdout) | {"peak_rss_kib": peak_rss_kib(process.pid)}
@@ -331,7 +352,7 @@ def measure(host, loadgen, library, workload, log):
         process.wait()
 
 
-def measure_all(host, loadgen, libraries, pairs, out):
+def measure_all(host, loadgen, libraries, pairs, logs):
     """All samples: a warm-up, then `pairs` of each workload in alternating order."""
     harness = {"bench_host": digest(host), "loadgen": digest(loadgen)}
     samples = []
@@ -339,7 +360,7 @@ def measure_all(host, loadgen, libraries, pairs, out):
         for pair in range(pairs + 1):
             sides = list(libraries.items())
             for side, library in sides if pair % 2 else reversed(sides):
-                log = out / "logs" / f"{len(samples):03}-{side}.log"
+                log = logs / f"{len(samples):03}-{side}.log"
                 sample = {
                     "name": name, "side": side, "pair": pair, "warmup": pair == 0,
                     "harness": harness, "log": log.name,
@@ -380,8 +401,12 @@ def main():
     if options.pairs < 1:
         parser.error("--pairs must be positive")
     out = options.out.resolve()
-    shutil.rmtree(out / "logs", ignore_errors=True)
-    (out / "logs").mkdir(parents=True)
+    logs = out / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    # those of an earlier run, and nothing else in a folder that the caller chose
+    for name in ("build-*.log", "[0-9][0-9][0-9]-baseline.log", "[0-9][0-9][0-9]-candidate.log"):
+        for old in logs.glob(name):
+            old.unlink()
     TARGET.mkdir(exist_ok=True)
 
     revisions, libraries, unavailable = {}, {}, {}
@@ -392,16 +417,21 @@ def main():
         try:
             if sha is None:
                 raise Unavailable(f"commit {ref!r} not found" if ref else "none given")
-            libraries[side] = build_library(sha, out / "logs" / f"build-{side}.log")
+            same = [s for s in libraries if revisions[s]["sha"] == sha]
+            libraries[side] = (
+                libraries[same[0]] if same else build_library(sha, logs / f"build-{side}.log")
+            )
             revisions[side]["library_sha256"] = digest(libraries[side])
         except Unavailable as error:
             unavailable[side] = str(error)
     samples = []
-    if libraries:
-        host, loadgen = build_harness(
-            list(reversed(libraries.values())), out / "logs" / "build-harness.log"
-        )
-        samples = measure_all(host, loadgen, libraries, options.pairs, out)
+    # without a candidate there is nothing to learn
+    if "candidate" in libraries:
+        try:
+            programs = build_harness(reversed(libraries.values()), logs / "build-harness.log")
+            samples = measure_all(*programs, libraries, options.pairs, logs)
+        except Unavailable as error:
+            unavailable["candidate"] = str(error)
     report = {
         "revisions": revisions,
         "environment": environment(),
@@ -414,7 +444,7 @@ def main():
     text = markdown(report)
     (out / "report.md").write_text(text)
     print(text, end="")
-    if not candidate_usable(samples, unavailable):
+    if not candidate_usable(samples, options.pairs, unavailable):
         print("error: the candidate could not be measured", file=sys.stderr)
         return 1
     return 0
