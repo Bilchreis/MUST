@@ -107,3 +107,13 @@ gh workflow run Performance -f baseline=v0.3.1 -f candidate=my-branch
 ```
 
 The report is in the run's summary, and with all samples and logs in its artifact `performance-report`, kept for 30 days (or less, if the repository's limit is lower). Copy what matters into the pull request or issue before that.
+
+The first results, of the version after 0.3.1 against 0.3.1 with ten pairs on a runner with 4 CPUs (22 December 2026), as medians of the baseline → the candidate:
+
+| Workload | Latency p50 | p95 | p99 | Throughput | Peak memory |
+|---|---|---|---|---|---|
+| fanout, 1 subscriber | 0.040 → 0.039 ms | 0.045 → 0.046 ms | 0.053 → 0.098 ms ⚠ | 162,000 → 161,000/s | 10.4 → 10.6 MiB |
+| fanout, 16 subscribers | 0.096 → 0.096 ms | 0.126 → 0.126 ms | 0.138 → 0.138 ms | 484,000 → 486,000/s | 27.2 → 27.1 MiB |
+| 8 stalled snapshot readers | 0.044 → 0.044 ms | 0.053 → 0.054 ms | 0.067 → 0.068 ms | | 129.6 → 129.8 MiB |
+
+The flag is an example of one not to believe at once: half of the candidate's ten runs were as fast as the baseline's, the others took 0.14 to 0.22 ms, and two comparisons shortly before showed no difference.
