@@ -58,7 +58,8 @@ jobs:
           for name in BASELINE CANDIDATE; do
             # only the branch of this run is checked out, the others are at origin
             ref=${!name}
-            if [ -n "$ref" ] && ! git rev-parse --verify --quiet --end-of-options "$ref^{commit}" > /dev/null; then
+            if [ -n "$ref" ] && ! git rev-parse --verify --quiet --end-of-options "$ref^{commit}" > /dev/null &&
+              git rev-parse --verify --quiet --end-of-options "origin/$ref^{commit}" > /dev/null; then
               declare "$name=origin/$ref"
             fi
           done

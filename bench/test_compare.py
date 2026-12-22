@@ -86,6 +86,13 @@ class Compare(unittest.TestCase):
         result = compare.compare(samples([1.0] * 5, [1.2] * 5), PAIRS, {})
         self.assertIn("| latency p50 | 1 ± 0 ms | 1.2 ± 0 ms | +20.0% | ⚠ |", report(result))
 
+    def test_exactly_at_a_limit(self):
+        # 1.1 - 1.0 is a little more than 0.1
+        self.assertEqual(self.flags([1.0] * 5, [1.1] * 5), set())
+        self.assertIn("latency p50", self.flags([1.0] * 5, [1.101] * 5))
+        # three deviations of 0.1
+        self.assertEqual(self.flags([0.9, 0.9, 1.0, 1.1, 1.1], [1.3] * 5), set())
+
     def test_improvement_is_not_flagged(self):
         self.assertEqual(self.flags([1.0] * 5, [0.5] * 5), set())
         self.assertEqual(self.flags([1000.0] * 5, [2000.0] * 5, "throughput"), set())
@@ -175,17 +182,49 @@ class Report(unittest.TestCase):
 
 
 class Build(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.scratch = Path(scratch.name)
+
     def test_revision_without_a_workspace(self):
-        # an empty commit: cargo must not find the workspace of this checkout instead
-        tree = compare.output("git", "hash-object", "-t", "tree", "-w", "/dev/null")
-        environment = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t", "GIT_COMMITTER_NAME": "t",
-                       "GIT_COMMITTER_EMAIL": "t"}
-        with mock.patch.dict(os.environ, environment):
-            commit = compare.output("git", "commit-tree", tree, "-m", "empty")
-        with tempfile.TemporaryDirectory() as scratch:
-            with mock.patch.object(compare, "TARGET", Path(scratch)):
-                with self.assertRaisesRegex(compare.Unavailable, "it has no Cargo.toml"):
-                    compare.build_library(commit, Path(scratch) / "log")
+        # an empty commit in a workspace, which cargo must not find instead
+        repository = self.scratch / "repository"
+        target = repository / "target"
+        target.mkdir(parents=True)
+        (repository / "Cargo.toml").write_text("[workspace]\n")
+        identity = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t", "GIT_COMMITTER_NAME": "t",
+                    "GIT_COMMITTER_EMAIL": "t"}
+        with (
+            mock.patch.multiple(compare, ROOT=repository, TARGET=target),
+            mock.patch.dict(os.environ, identity),
+        ):
+            compare.output("git", "init", "--quiet")
+            compare.output("git", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "t")
+            with self.assertRaisesRegex(compare.Unavailable, "it has no Cargo.toml"):
+                compare.build_library(compare.resolve("HEAD"), self.scratch / "log")
+
+    def cargo_build(self, name):
+        manifest = self.scratch / "Cargo.toml"
+        manifest.write_text('[package]\nname = "tiny"\nversion = "0.0.0"\nedition = "2021"\n')
+        (self.scratch / "Cargo.lock").write_text(
+            'version = 3\n\n[[package]]\nname = "tiny"\nversion = "0.0.0"\n'
+        )
+        (self.scratch / "src").mkdir(exist_ok=True)
+        (self.scratch / "src" / "main.rs").write_text("fn main() {}\n")
+        return compare.cargo_build(self.scratch / "log", manifest, self.scratch / "out", name)
+
+    def test_target_of_the_environment_is_ignored(self):
+        with mock.patch.dict(os.environ, {"CARGO_BUILD_TARGET": "no-such-target"}):
+            built = self.cargo_build("tiny")
+        self.assertIsNotNone(built, (self.scratch / "log").read_text())
+        self.assertEqual(subprocess.run([built], check=False).returncode, 0)
+
+    def test_file_of_an_earlier_build_does_not_count(self):
+        old = self.cargo_build("tiny").with_name("other")
+        old.write_text("old")
+        self.assertIsNone(self.cargo_build("other"))
+        self.assertFalse(old.exists())
 
 
 class Host(unittest.TestCase):

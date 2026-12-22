@@ -15,6 +15,7 @@ only if the candidate could not be measured. See README.md for the workloads.
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -113,6 +114,11 @@ def difference(samples):
     return None
 
 
+def exceeds(value, limit):
+    """Whether it is more, by more than the rounding of the calculation."""
+    return value > limit and not math.isclose(value, limit)
+
+
 def compare_metric(baseline, candidate, more_is_better):
     before, after = median(baseline), median(candidate)
     change = after - before
@@ -122,7 +128,8 @@ def compare_metric(baseline, candidate, more_is_better):
         "candidate": {"median": after, "mad": spread(candidate), "samples": len(candidate)},
         # from 0 there is no relative change
         "change": change / before if before else None,
-        "flagged": adverse > FLAG_RELATIVE * before and adverse > FLAG_MADS * spread(baseline),
+        "flagged": exceeds(adverse, FLAG_RELATIVE * before)
+        and exceeds(adverse, FLAG_MADS * spread(baseline)),
     }
 
 
@@ -236,6 +243,23 @@ def logged(log, *command, **options):
     return done.returncode == 0
 
 
+def cargo_build(log, manifest, folder, name, *options):
+    """Builds a release; returns the path of the file `name`, or None if it failed."""
+    # named, as the environment or a configuration may set another one, and then the file
+    # is in another folder
+    host = re.search(r"^host: (\S+)$", output("rustc", "-vV") or "", re.MULTILINE)
+    if not host:
+        raise Unavailable("rustc does not name its host")
+    built = folder / host[1] / "release" / name
+    # that of an earlier run must not pass for this one
+    built.unlink(missing_ok=True)
+    done = logged(
+        log, "cargo", "build", "--locked", "--release", "--manifest-path", str(manifest),
+        "--target", host[1], "--target-dir", str(folder), *options, cwd=manifest.parent,
+    )
+    return built if done and built.exists() else None
+
+
 def build_library(sha, log):
     """Builds the commit's library in a folder of its own; returns its path."""
     place = TARGET / f"rev-{sha}"
@@ -252,12 +276,10 @@ def build_library(sha, log):
     manifest = source / "Cargo.toml"
     if not manifest.exists():
         raise Unavailable("it has no Cargo.toml")
-    if not logged(
-        log, "cargo", "build", "--locked", "--release", "-p", "must-ffi",
-        "--manifest-path", str(manifest), "--target-dir", str(place / "build"), cwd=source,
-    ):
+    built = cargo_build(log, manifest, place / "build", "libmust_ffi.so", "-p", "must-ffi")
+    if not built:
         raise Unavailable(f"its library does not build, see {log.name}")
-    shutil.copy(place / "build" / "release" / "libmust_ffi.so", library)
+    shutil.copy(built, library)
     return library
 
 
@@ -275,12 +297,10 @@ def build_harness(library, log):
             raise Unavailable(f"ABI mismatch: the library has no {', '.join(missing)}")
         raise Unavailable(f"bench_host does not build, see {log.name}")
     manifest = BENCH / "loadgen" / "Cargo.toml"
-    if not logged(
-        log, "cargo", "build", "--locked", "--release", "--manifest-path", str(manifest),
-        "--target-dir", str(TARGET / "loadgen"),
-    ):
+    loadgen = cargo_build(log, manifest, TARGET / "loadgen", "loadgen")
+    if not loadgen:
         raise Unavailable(f"loadgen does not build, see {log.name}")
-    return host, TARGET / "loadgen" / "release" / "loadgen"
+    return host, loadgen
 
 
 def free_port():

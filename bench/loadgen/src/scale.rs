@@ -156,7 +156,7 @@ pub async fn stalled(addr: &str, stalled: usize, duration: Duration) -> Result<V
 
     let mut bytes = 0;
     for mut client in clients {
-        bytes += client.snapshot(&expected).await?;
+        bytes += client.snapshot(&expected).await??;
     }
     Ok(json!({
         "delivered": expected.len() * stalled,
@@ -276,7 +276,7 @@ impl Client {
         let deadline = Instant::now() + FIRST_VALUES;
         loop {
             self.send("activate m").await?;
-            let complete = self.snapshot(&expected).await;
+            let complete = self.snapshot(&expected).await?;
             self.send("deactivate m").await?;
             self.until("inactive m").await?;
             match complete {
@@ -288,8 +288,9 @@ impl Client {
     }
 
     /// Reads the reports of an activation, which must be the value of each expected
-    /// parameter; returns their bytes.
-    async fn snapshot(&mut self, expected: &Parameters) -> Result<usize> {
+    /// parameter; returns their bytes, or what was wrong with them. The outer error is a
+    /// refused activation or a lost connection.
+    async fn snapshot(&mut self, expected: &Parameters) -> Result<Result<usize>> {
         let mut missing = expected.clone();
         let mut bytes = 0;
         let mut problem = None;
@@ -318,7 +319,7 @@ impl Client {
         if let Some(name) = missing.keys().next() {
             problem.get_or_insert(format!("snapshot without {name}"));
         }
-        problem.map_or(Ok(bytes), Err)
+        Ok(problem.map_or(Ok(bytes), Err))
     }
 
     /// Reads until a line starting with `reply`. An error reply to a request is a failure.
@@ -438,6 +439,9 @@ mod tests {
         NoValue,
         /// Answers `activate` with an error.
         Refused,
+        /// Answers `activate m` with an error, and closes the connection on any further
+        /// request.
+        RefusedModule,
         /// Has no value for the matrix.
         NoMatrix,
         /// Sends a matrix with fewer bytes than it says.
@@ -514,9 +518,13 @@ mod tests {
                         "ping" => format!("pong {rest} [null, {{}}]\n"),
                         "describe" => format!("describing . {}\n", description()),
                         "activate" if fault == Fault::Silent => String::new(),
-                        "activate" if fault == Fault::Refused => {
+                        "activate" if fault == Fault::Refused && rest.is_empty() => {
                             "error_activate . [\"InternalError\", \"no\", {}]\n".into()
                         }
+                        "activate" if fault == Fault::RefusedModule => {
+                            "error_activate m [\"NoSuchModule\", \"no\", {}]\n".into()
+                        }
+                        "deactivate" if fault == Fault::RefusedModule => return None,
                         "activate" => {
                             active = true;
                             match rest {
@@ -618,6 +626,7 @@ mod tests {
             ),
             (Fault::Cut, "unexpected in a snapshot: update images:image "),
             (Fault::Refused, "error_activate . "),
+            (Fault::RefusedModule, "error_activate m "),
         ] {
             let addr = node(fault).await;
             let error = stalled(&addr, 1, Duration::from_millis(20)).await;
