@@ -110,7 +110,8 @@ After the snapshot the endpoint sends:
   `node_created`, `node_started` (address, structure, warnings), `node_stopped`,
   `node_failed` (messages), `node_removed`,
   `client_connected`, `client_disconnected` (reason), `client_activated`,
-  `client_deactivated` (module, or none for the whole node),
+  `client_deactivated` (module, or none for the whole node; the latter also when a client
+  with activated updates sends `*IDN?`, which resets its connection),
   `message` (only for nodes with traffic subscribed: `client`, `direction`
   `received`/`sent`, `time`, `text` cut to 4 KiB with `truncated`),
   `update` (a parameter's `report`/`error`, see below),

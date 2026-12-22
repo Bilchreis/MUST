@@ -71,6 +71,11 @@ struct Activation {
 }
 
 impl Activation {
+    /// Whether anything was activated and not deactivated as a whole since.
+    fn is_active(&self) -> bool {
+        self.all || !self.modules.is_empty()
+    }
+
     fn includes(&self, module: &str) -> bool {
         if self.all {
             !self.excluded.contains(module)
@@ -472,7 +477,14 @@ impl Hub {
         };
         let was_off = conn.logging.is_off();
         conn.logging.set(module, level);
-        match (was_off, conn.logging.is_off()) {
+        self.count_logging(was_off, conn.logging.is_off());
+        conn.push(protocol::logging(module, echo).into(), false);
+    }
+
+    /// Keeps the number of logging connections, for a connection whose logging changed.
+    /// Called under the connections lock.
+    fn count_logging(&self, was_off: bool, is_off: bool) {
+        match (was_off, is_off) {
             (true, false) => {
                 self.logging.fetch_add(1, Ordering::AcqRel);
             }
@@ -481,7 +493,6 @@ impl Hub {
             }
             _ => {}
         }
-        conn.push(protocol::logging(module, echo).into(), false);
     }
 
     // --- connections
@@ -517,8 +528,8 @@ impl Hub {
 
     /// Updates the logging count for a connection that was removed.
     fn forget_logging(&self, removed: Option<&ConnSink>) {
-        if removed.is_some_and(|conn| !conn.logging.is_off()) {
-            self.logging.fetch_sub(1, Ordering::AcqRel);
+        if let Some(conn) = removed {
+            self.count_logging(conn.logging.is_off(), true);
         }
     }
 
@@ -529,12 +540,20 @@ impl Hub {
         }
     }
 
-    /// `*IDN?`: deactivates all updates and replies with the identification.
+    /// `*IDN?`: sets the connection to a fresh state, without updates and log events, and
+    /// replies with the identification. Lines queued before stay queued.
     pub(crate) fn identify(&self, id: ConnectionId) {
         let mut state = self.lock();
-        if let Some(conn) = state.conns.get_mut(&id) {
-            conn.activation = Activation::default();
-            conn.push(protocol::identification().into(), false);
+        let Some(conn) = state.conns.get_mut(&id) else {
+            return;
+        };
+        let activation = std::mem::take(&mut conn.activation);
+        let logging = std::mem::take(&mut conn.logging);
+        self.count_logging(logging.is_off(), true);
+        conn.push(protocol::identification().into(), false);
+        drop(state);
+        if activation.is_active() {
+            self.emit(NodeEvent::ClientDeactivated { id, module: None });
         }
     }
 
