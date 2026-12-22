@@ -215,13 +215,15 @@ impl Snapshot {
         reported_parameters(model, module)
             .zip(states)
             .map(move |((module, parameter), state)| {
-                // without a value for this client only: nothing was read, so nothing is
-                // cached
-                let state = state.unwrap_or_else(|| {
-                    let error = no_value_yet();
-                    Arc::new(CacheEntry::Error { error, t })
-                });
-                update_line(module, parameter, &state)
+                // for this client only: nothing was read, so nothing is cached
+                let error = || CacheEntry::Error {
+                    error: no_value_yet(),
+                    t,
+                };
+                state.map_or_else(
+                    || update_line(module, parameter, &error()),
+                    |entry| update_line(module, parameter, &entry),
+                )
             })
             .chain(std::iter::once_with(move || active))
     }
@@ -281,7 +283,7 @@ pub(crate) struct QueueStats {
     /// Queued bytes of unsolicited updates and `log` events; an update that would exceed
     /// the limit closes the connection, a `log` event is dropped.
     pub updates: AtomicUsize,
-    /// Signalled whenever the writer has sent something.
+    /// Signalled whenever the writer has sent a line or a whole snapshot.
     pub drained: Notify,
     /// Set by the hub when an update would exceed the limit and the connection is closed.
     pub overflowed: AtomicBool,

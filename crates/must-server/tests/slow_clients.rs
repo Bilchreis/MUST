@@ -73,17 +73,6 @@ async fn event<T>(
     .expect("no such event")
 }
 
-/// The lines announced as sent until now.
-fn sent(events: &mut tokio::sync::broadcast::Receiver<NodeEvent>) -> Vec<String> {
-    let mut lines = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        if let NodeEvent::MessageSent { line, .. } = event {
-            lines.push(line.to_string());
-        }
-    }
-    lines
-}
-
 fn start(builder: NodeBuilder) -> RunningNode {
     builder.build().unwrap().spawn(&Handle::current()).unwrap()
 }
@@ -382,7 +371,11 @@ async fn large_describe_is_not_a_slow_client() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn oversized_activation() {
     // the snapshot and each of its reports exceed the limit
-    let builder = NodeBuilder::new("n", "a node").max_outgoing_bytes(64 * 1024);
+    let builder = NodeBuilder::new("n", "a node")
+        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .log_files(must_server::logfiles::LogFiles::off())
+        .discovery(must_server::Discovery::off())
+        .max_outgoing_bytes(64 * 1024);
     let n = start(builder.module(big()).unwrap());
     let mut events = n.subscribe();
     let mut c = Client::connect(n.local_addr()).await;
@@ -402,9 +395,15 @@ async fn oversized_activation() {
 
     // each line is announced once
     let mut announced = Vec::new();
-    while announced.len() < received.len() {
-        announced.extend(sent(&mut events));
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    while announced
+        .last()
+        .is_none_or(|l: &String| !l.starts_with("pong"))
+    {
+        let line = event(&mut events, |e| match e {
+            NodeEvent::MessageSent { line, .. } => Some(line.to_string()),
+            _ => None,
+        });
+        announced.push(line.await);
     }
     assert!(announced == received, "{} lines", announced.len());
 }
@@ -485,10 +484,28 @@ async fn stalled_snapshot_ends_with_the_connection() {
         n.update("s", "text", Value::String(chunk.clone())).unwrap();
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let announced = sent(&mut events).len();
     n.update("s", "text", Value::String(chunk)).unwrap();
-    assert!(disconnected(&mut events, "too much unread data").await);
+    let mut announced = 0;
+    loop {
+        let sent = event(&mut events, |e| match e {
+            NodeEvent::MessageSent { .. } => Some(true),
+            NodeEvent::ClientDisconnected { reason, .. } => {
+                assert_eq!(reason, "too much unread data");
+                Some(false)
+            }
+            _ => None,
+        });
+        if !sent.await {
+            break;
+        }
+        announced += 1;
+    }
     assert!(announced < BIG, "{announced} of {BIG} lines announced");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while let Ok(event) = events.try_recv() {
+        let sent = matches!(event, NodeEvent::MessageSent { .. });
+        assert!(!sent, "announced after the end");
+    }
 
     // a stopping node does not wait for the client
     let n = build();

@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{Client, Sim, node};
-use must_server::{NodeEvent, RunningNode};
+use must_server::{Module, NodeEvent, Parameter, RunningNode};
+use must_types::{DataInfo, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
@@ -247,29 +248,62 @@ async fn raw_tcp_still_works() {
     assert!(c.line().await.starts_with("ISSE,SECoP,"));
 }
 
-#[tokio::test]
-async fn activation_larger_than_the_limit() {
-    let mut module = must_server::Module::new("big", "large values").interface_classes([]);
+/// A module `big` with three cached strings, together more than the sockets take of a
+/// client that does not read.
+fn big() -> Module {
+    let mut module = Module::new("big", "large values").interface_classes([]);
     for name in ["a", "b", "c"] {
-        let info = must_types::DataInfo::string().build().unwrap();
-        let parameter = must_server::Parameter::new(name, info, "text")
+        let info = DataInfo::string().build().unwrap();
+        let parameter = Parameter::new(name, info, "text")
             .cached()
-            .initial_value(must_types::Value::String("x".repeat(100_000)));
+            .initial_value(Value::String("x".repeat(BIG_LEN)));
         module = module.parameter(parameter).unwrap();
     }
+    module
+}
+
+const BIG_LEN: usize = 6 << 20;
+
+/// The next line announced as sent.
+async fn announced(events: &mut tokio::sync::broadcast::Receiver<NodeEvent>) -> String {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let NodeEvent::MessageSent { line, .. } = events.recv().await.unwrap() {
+                return line.to_string();
+            }
+        }
+    })
+    .await
+    .expect("nothing announced")
+}
+
+async fn activated(events: &mut tokio::sync::broadcast::Receiver<NodeEvent>) {
+    while !matches!(
+        events.recv().await.unwrap(),
+        NodeEvent::ClientActivated { .. }
+    ) {}
+}
+
+#[tokio::test]
+async fn activation_larger_than_the_limit() {
     let n = node(Arc::new(Sim::default()))
-        .module(module)
+        .module(big())
         .unwrap()
-        .websockets(true)
-        .max_outgoing_bytes(50_000)
-        .build()
-        .unwrap()
-        .spawn(&Handle::current())
-        .unwrap();
-    let mut events = n.subscribe();
+        .max_outgoing_bytes(50_000);
+    let n = n.build().unwrap().spawn(&Handle::current()).unwrap();
+    let mut other = Client::connect(n.local_addr()).await;
     let mut c = WsClient::connect(&n).await;
+    let mut events = n.subscribe();
     c.send("activate big").await;
     c.send("ping end").await;
+    activated(&mut events).await;
+
+    // while it does not read: others go on, and an update comes after its snapshot
+    let mut own = n.subscribe();
+    n.update("big", "c", Value::String("new".into())).unwrap();
+    assert!(other.request("ping other").await.starts_with("pong other "));
+    assert!(announced(&mut own).await.starts_with("pong other "));
+
     let mut received = Vec::new();
     while received
         .last()
@@ -277,17 +311,44 @@ async fn activation_larger_than_the_limit() {
     {
         received.push(c.message().await);
     }
-    assert_eq!(received.len(), 5);
+    assert_eq!(received.len(), 6);
     for (line, name) in received.iter().zip(["a", "b", "c"]) {
-        assert!(line.starts_with(&format!("update big:{name} [\"xxx")) && line.len() > 100_000);
+        assert!(line.starts_with(&format!("update big:{name} [\"xxx")) && line.len() > BIG_LEN);
     }
     assert_eq!(received[3], "active big");
-    let mut announced = Vec::new();
-    while announced.len() < received.len() {
-        let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
-        if let NodeEvent::MessageSent { line, .. } = event.unwrap().unwrap() {
-            announced.push(line.to_string());
+    assert!(received[4].starts_with("update big:c [\"new\","));
+    for line in received {
+        assert!(announced(&mut own).await == line, "{line:.80}");
+    }
+}
+
+/// A line that arrives complete although the node stops while sending it is announced.
+#[tokio::test(flavor = "multi_thread")]
+async fn line_sent_with_the_close_frame() {
+    let n = node(Arc::new(Sim::default())).module(big()).unwrap();
+    let n = n.build().unwrap().spawn(&Handle::current()).unwrap();
+    let mut c = WsClient::connect(&n).await;
+    let mut events = n.subscribe();
+    c.send("activate big").await;
+    activated(&mut events).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let stopping = tokio::spawn(async move { n.stop().await });
+    let mut received = Vec::new();
+    loop {
+        match c.frame().await {
+            (1, line) => received.push(String::from_utf8(line).unwrap()),
+            (opcode, _) => {
+                assert_eq!(opcode, 8);
+                break;
+            }
         }
     }
-    assert_eq!(announced, received);
+    stopping.await.unwrap();
+    assert_ne!(received.len(), 0);
+    for line in received {
+        assert!(announced(&mut events).await == line, "{line:.80}");
+    }
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event, NodeEvent::MessageSent { .. }));
+    }
 }
