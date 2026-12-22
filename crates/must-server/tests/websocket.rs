@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{Client, Sim, node};
-use must_server::{Module, NodeEvent, Parameter, RunningNode};
+use must_server::{ConnectionId, Module, NodeEvent, Parameter, RunningNode};
 use must_types::{DataInfo, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -264,24 +264,43 @@ fn big() -> Module {
 
 const BIG_LEN: usize = 6 << 20;
 
-/// The next line announced as sent.
-async fn announced(events: &mut tokio::sync::broadcast::Receiver<NodeEvent>) -> String {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let NodeEvent::MessageSent { line, .. } = events.recv().await.unwrap() {
-                return line.to_string();
-            }
-        }
-    })
-    .await
-    .expect("nothing announced")
+type Events = tokio::sync::broadcast::Receiver<NodeEvent>;
+
+async fn event(events: &mut Events) -> NodeEvent {
+    tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .expect("no event")
+        .unwrap()
 }
 
-async fn activated(events: &mut tokio::sync::broadcast::Receiver<NodeEvent>) {
-    while !matches!(
-        events.recv().await.unwrap(),
-        NodeEvent::ClientActivated { .. }
-    ) {}
+/// Waits until a client activated; returns which.
+async fn activated(events: &mut Events) -> ConnectionId {
+    loop {
+        if let NodeEvent::ClientActivated { id, .. } = event(events).await {
+            return id;
+        }
+    }
+}
+
+/// The lines announced as sent until a client disconnects.
+async fn announced_until_the_end(events: &mut Events) -> Vec<String> {
+    let mut lines = Vec::new();
+    loop {
+        match event(events).await {
+            NodeEvent::MessageSent { line, .. } => lines.push(line.to_string()),
+            NodeEvent::ClientDisconnected { .. } => return lines,
+            _ => {}
+        }
+    }
+}
+
+/// Checks for equality, without printing the large lines.
+fn assert_same(announced: &[String], received: &[String]) {
+    let starts = |lines: &[String]| -> Vec<String> {
+        lines.iter().map(|line| format!("{line:.20}")).collect()
+    };
+    assert_eq!(starts(announced), starts(received));
+    assert!(announced == received, "the lines differ further on");
 }
 
 #[tokio::test]
@@ -296,13 +315,11 @@ async fn activation_larger_than_the_limit() {
     let mut events = n.subscribe();
     c.send("activate big").await;
     c.send("ping end").await;
-    activated(&mut events).await;
+    let id = activated(&mut events).await;
 
     // while it does not read: others go on, and an update comes after its snapshot
-    let mut own = n.subscribe();
     n.update("big", "c", Value::String("new".into())).unwrap();
     assert!(other.request("ping other").await.starts_with("pong other "));
-    assert!(announced(&mut own).await.starts_with("pong other "));
 
     let mut received = Vec::new();
     while received
@@ -317,38 +334,77 @@ async fn activation_larger_than_the_limit() {
     }
     assert_eq!(received[3], "active big");
     assert!(received[4].starts_with("update big:c [\"new\","));
-    for line in received {
-        assert!(announced(&mut own).await == line, "{line:.80}");
+
+    // how much the sockets take at once varies, so the order is only certain per client
+    let (mut announced, mut to_other) = (Vec::new(), Vec::new());
+    while announced.len() < received.len() || to_other.is_empty() {
+        if let NodeEvent::MessageSent { id: to, line } = event(&mut events).await {
+            let lines = if to == id {
+                &mut announced
+            } else {
+                &mut to_other
+            };
+            lines.push(line.to_string());
+        }
+    }
+    assert_same(&announced, &received);
+    assert!(to_other.len() == 1 && to_other[0].starts_with("pong other "));
+}
+
+impl WsClient {
+    /// Activates `big`, and returns while one of its lines is being sent.
+    async fn stall(&mut self) {
+        self.send("activate big").await;
+        let mut first = [0];
+        let arriving = self.stream.peek(&mut first);
+        let arriving = tokio::time::timeout(Duration::from_secs(5), arriving).await;
+        assert_eq!(arriving.expect("nothing arrives").unwrap(), 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    /// The messages up to the close frame.
+    async fn rest(&mut self) -> Vec<String> {
+        let mut received = Vec::new();
+        loop {
+            match self.frame().await {
+                (1, line) => received.push(String::from_utf8(line).unwrap()),
+                (opcode, _) => {
+                    assert_eq!(opcode, 8);
+                    return received;
+                }
+            }
+        }
     }
 }
 
 /// A line that arrives complete although the node stops while sending it is announced.
 #[tokio::test(flavor = "multi_thread")]
-async fn line_sent_with_the_close_frame() {
+async fn line_sent_before_the_nodes_close_frame() {
     let n = node(Arc::new(Sim::default())).module(big()).unwrap();
     let n = n.build().unwrap().spawn(&Handle::current()).unwrap();
     let mut c = WsClient::connect(&n).await;
     let mut events = n.subscribe();
-    c.send("activate big").await;
-    activated(&mut events).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    c.stall().await;
     let stopping = tokio::spawn(async move { n.stop().await });
-    let mut received = Vec::new();
-    loop {
-        match c.frame().await {
-            (1, line) => received.push(String::from_utf8(line).unwrap()),
-            (opcode, _) => {
-                assert_eq!(opcode, 8);
-                break;
-            }
-        }
-    }
+    let received = c.rest().await;
     stopping.await.unwrap();
     assert_ne!(received.len(), 0);
-    for line in received {
-        assert!(announced(&mut events).await == line, "{line:.80}");
-    }
-    while let Ok(event) = events.try_recv() {
-        assert!(!matches!(event, NodeEvent::MessageSent { .. }));
+    assert_same(&announced_until_the_end(&mut events).await, &received);
+}
+
+/// The same if the client closes. Several times, as the reading or the writing half of the
+/// connection may be the one to send the rest of the line.
+#[tokio::test(flavor = "multi_thread")]
+async fn line_sent_before_the_answer_to_a_close_frame() {
+    let n = node(Arc::new(Sim::default())).module(big()).unwrap();
+    let n = n.build().unwrap().spawn(&Handle::current()).unwrap();
+    for _ in 0..8 {
+        let mut c = WsClient::connect(&n).await;
+        let mut events = n.subscribe();
+        c.stall().await;
+        c.send_frame(0x88, &1000u16.to_be_bytes()).await;
+        let received = c.rest().await;
+        assert_ne!(received.len(), 0);
+        assert_same(&announced_until_the_end(&mut events).await, &received);
     }
 }

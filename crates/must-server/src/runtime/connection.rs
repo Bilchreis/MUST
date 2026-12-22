@@ -139,8 +139,8 @@ impl Sink {
         }
     }
 
-    /// Ends the connection; a WebSocket is closed with `frame` first. Returns whether that
-    /// was sent, and so everything the WebSocket had taken before.
+    /// Ends the connection; a WebSocket is closed with `frame` first. Returns whether
+    /// everything was sent that the WebSocket had taken before.
     async fn finish(self, frame: CloseFrame) -> bool {
         match self {
             Self::Tcp(mut writer) => {
@@ -149,10 +149,10 @@ impl Sink {
             }
             Self::WebSocket(mut sink) => {
                 let mut sent = false;
-                // fails at once when the client closed already
                 let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                    if sink.send(Message::Close(Some(frame))).await.is_ok() {
-                        sent = true;
+                    // on its own, as the close frame is refused when the client closed already
+                    sent = sink.flush().await.is_ok();
+                    if sent && sink.send(Message::Close(Some(frame))).await.is_ok() {
                         let _ = sink.close().await;
                     }
                 })
@@ -1125,6 +1125,7 @@ mod tests {
         let mut end = Vec::new();
         while !end.ends_with(b"\nactive\n") {
             let n = client.read(&mut received).await.unwrap();
+            assert_ne!(n, 0, "closed");
             end.extend_from_slice(&received[..n]);
             end.drain(..end.len().saturating_sub(8));
         }
