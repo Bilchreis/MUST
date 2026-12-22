@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use must_server::RunningNode;
 use must_server::monitor::ExternalNode;
+use must_types::SecopError;
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::oneshot;
 
@@ -207,17 +208,23 @@ impl State {
     }
 }
 
-/// Queues a polled request of `context`; `None` if the context is gone.
-pub(crate) fn enqueue(context: &str, pending: Pending) -> Option<u64> {
+/// Queues a polled request of `context` if `check` still allows it; `None` if the context
+/// is gone. `check` runs under the lock, so nothing delays the request after it; it must
+/// not lock the state.
+pub(crate) fn enqueue(
+    context: &str,
+    pending: Pending,
+    check: impl FnOnce() -> Result<(), SecopError>,
+) -> Result<Option<u64>, SecopError> {
     let mut state = lock();
+    check()?;
     state.next_id += 1;
     let id = state.next_id;
-    state
-        .contexts
-        .get_mut(context)?
-        .queue
-        .push_back((id, pending));
-    Some(id)
+    let Some(context) = state.contexts.get_mut(context) else {
+        return Ok(None);
+    };
+    context.queue.push_back((id, pending));
+    Ok(Some(id))
 }
 
 /// A queued request of a module. Dropping it (answered, timed out, or abandoned because
@@ -273,6 +280,8 @@ pub(crate) fn shut_down(runtime: Runtime) {
 
 #[cfg(test)]
 mod tests {
+    use must_types::ErrorClass;
+
     use super::*;
 
     #[test]
@@ -286,5 +295,36 @@ mod tests {
         assert_eq!(list.len(), MAX_MESSAGES);
         assert_eq!(list.front().map(String::as_str), Some("5"));
         assert_eq!(messages.take(), (0, VecDeque::new()), "taken");
+    }
+
+    #[test]
+    fn a_request_is_checked_as_it_is_queued() {
+        let name = "checked as it is queued";
+        let context = Context {
+            callbacks: false,
+            current: None,
+            queue: VecDeque::new(),
+        };
+        lock().contexts.insert(name.to_owned(), context);
+        let pending = || Pending {
+            node: "node".to_owned(),
+            module: "mod".to_owned(),
+            accessible: "target".to_owned(),
+            action: 0,
+            value: None,
+            reply: oneshot::channel().0,
+        };
+        let queued = || lock().contexts[name].queue.len();
+
+        let refused = enqueue(name, pending(), || {
+            assert!(STATE.try_lock().is_err(), "nothing can come in between");
+            Err(SecopError::new(ErrorClass::RangeError, "too high"))
+        });
+        assert!(refused.is_err());
+        assert_eq!(queued(), 0);
+        assert!(matches!(enqueue(name, pending(), || Ok(())), Ok(Some(_))));
+        assert_eq!(queued(), 1);
+        lock().contexts.remove(name);
+        assert!(matches!(enqueue(name, pending(), || Ok(())), Ok(None)));
     }
 }

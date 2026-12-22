@@ -390,15 +390,14 @@ impl ModuleShared {
                 value,
                 reply,
             } => {
-                // again: the dynamic limits may have changed while the request waited
-                if let Err(error) = hub.check_dynamic_limits(module, &parameter, &value) {
-                    // the handler was not called, so nothing changed: no new epoch
-                    let _ = reply.send(Err(error));
-                    return;
-                }
                 let result = {
                     let (handler, ctx, p) = (Arc::clone(handler), self.ctx(), parameter.clone());
-                    guarded(hub, async move { handler.change(&ctx, &p, value).await }).await
+                    guarded(hub, async move {
+                        // again: the limits may have changed while the request waited
+                        ctx.check_limits(&p, &value)?;
+                        handler.change(&ctx, &p, value).await
+                    })
+                    .await
                 };
                 let result =
                     result.and_then(|reading| hub.publish_value(module, &parameter, reading));
@@ -424,19 +423,15 @@ impl ModuleShared {
                 echo,
                 reply,
             } => {
-                if let Some(value) = &value
-                    && let Err(error) = hub.check_dynamic_limits(module, &accessible, value)
-                {
-                    let _ = reply.send(Err(error));
-                    return;
-                }
                 // changes nothing: no epoch, no published value
                 let result = {
                     let (handler, ctx) = (Arc::clone(handler), self.ctx());
-                    guarded(
-                        hub,
-                        async move { handler.check(&ctx, &accessible, value).await },
-                    )
+                    guarded(hub, async move {
+                        if let Some(value) = &value {
+                            ctx.check_limits(&accessible, value)?;
+                        }
+                        handler.check(&ctx, &accessible, value).await
+                    })
                     .await
                 };
                 let result =

@@ -366,7 +366,6 @@ int ctest_server_callbacks(unsigned short port)
 
 static volatile int g_cb_released = 0;
 static volatile int g_cb_a = 0, g_cb_b = 0, g_cb_c = 0, g_cb_target = 0;
-static volatile double g_cb_limit = 200.0;
 
 static void get_cb(const char* name, enum SECoP_S_error* piError, CSECoPbaseType** ppData,
                    CSECoPbaseType** ppSigma, double* timestamp)
@@ -383,7 +382,7 @@ static void get_cb(const char* name, enum SECoP_S_error* piError, CSECoPbaseType
     } else {
         ++g_cb_c;
     }
-    SECoP_V_modifyDouble(*ppData, 0, 0, strcmp(name, "cbc:mod1:target_max") == 0 ? g_cb_limit : 2.5);
+    SECoP_V_modifyDouble(*ppData, 0, 0, 2.5);
     *piError = SECoP_S_SUCCESS;
 }
 
@@ -461,12 +460,11 @@ static void check_cb(const char* name, const CSECoPbaseType* pValue, enum SECoP_
     *piError = SECoP_S_SUCCESS;
 }
 
-/* node timeout 2 s: mod1 with a, target, which is checkable, and target_max (200). The
-   getter of a returns at once until ctest_cb_hold */
+/* node timeout 2 s: mod1 with a, target, which is checkable, and target_max (200). All have
+   values, so nothing is read at startup */
 int ctest_cb_limit_build(unsigned short port)
 {
-    g_cb_released = 1;
-    g_cb_limit = 200.0;
+    g_cb_released = 0;
     g_cb_a = g_cb_b = g_cb_c = g_cb_target = 0;
     OK(SECoP_S_initLibrary(NULL, 0, 1, "cbc"));
     OK(SECoP_S_createNode2("cbc", "limits after a timeout", "127.0.0.1", port, "cbc"));
@@ -480,23 +478,18 @@ int ctest_cb_limit_build(unsigned short port)
     OK(SECoP_S_addPropertyJSON("datainfo", "{\"type\":\"double\"}", "cbc"));
     OK(SECoP_S_setCheckFunction(check_cb, "cbc"));
     OK(add_cb_param("target_max"));
+    OK(SECoP_S_updateParameter2("cbc:mod1:a", "1", -1, NULL, 0, NAN));
+    OK(SECoP_S_updateParameter2("cbc:mod1:target", "1", -1, NULL, 0, NAN));
+    OK(SECoP_S_updateParameter2("cbc:mod1:target_max", "200", -1, NULL, 0, NAN));
     CHECK(complete("cbc") >= 0);
     return 0;
 }
 
-/* lowers target_max to 150, in the getter as well */
+/* lowers target_max to 150 */
 int ctest_cb_lower_limit(void)
 {
-    g_cb_limit = 150.0;
     OK(SECoP_S_updateParameter2("cbc:mod1:target_max", "150", -1, NULL, 0, NAN));
     return 0;
-}
-
-/* from now on the getter of mod1:a waits to be released */
-void ctest_cb_hold(void)
-{
-    g_cb_a = 0;
-    g_cb_released = 0;
 }
 
 int ctest_cb_calls(const char* parameter)

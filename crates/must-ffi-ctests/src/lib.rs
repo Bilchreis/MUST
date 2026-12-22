@@ -79,7 +79,6 @@ pub mod server {
         pub fn ctest_cb_hang_build(port: c_ushort, pollinterval: f64) -> c_int;
         pub fn ctest_cb_limit_build(port: c_ushort) -> c_int;
         pub fn ctest_cb_lower_limit() -> c_int;
-        pub fn ctest_cb_hold();
         pub fn ctest_cb_calls(parameter: *const c_char) -> c_int;
         pub fn ctest_cb_release();
         pub fn ctest_server_abandoned(step: c_int, port: c_ushort) -> c_int;

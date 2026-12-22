@@ -715,11 +715,6 @@ fn limit_lowered_while_a_getter_hangs() {
         // SAFETY: a C test with a port
         check("cb_limit_build", unsafe { c::ctest_cb_limit_build(port) });
         let mut client = Client::connect(port);
-        // the last parameter: the startup reads are done after it
-        let reply = client.request("read mod1:target_max");
-        assert_eq!(data(&reply)[0], 200.0, "{reply}");
-        // SAFETY: a C function without arguments
-        unsafe { c::ctest_cb_hold() };
         client.send("read mod1:a");
         getter_running();
         assert_eq!(data(&client.recv())[0], "TimeoutError");
