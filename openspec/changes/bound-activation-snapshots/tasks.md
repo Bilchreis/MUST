@@ -8,5 +8,5 @@
 
 ## 2. Verification and documentation
 
-- [ ] 2.1 Run `cargo test -p must-server --test slow_clients --test websocket --test events --test log_files`. Check Linux x86_64 and Windows x86_64 and i686 in CI.
-- [ ] 2.2 Compare paired trials and document encoded versus retained memory under NodeBuilder::max_outgoing_bytes.
+- [x] 2.1 Run `cargo test -p must-server --test slow_clients --test websocket --test events --test log_files`. Check Linux x86_64 and Windows x86_64 and i686 in CI.
+- [x] 2.2 Compare paired trials and document encoded versus retained memory under NodeBuilder::max_outgoing_bytes.
