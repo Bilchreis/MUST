@@ -65,8 +65,8 @@ jobs:
       - uses: actions/download-artifact@v5
         with:
           pattern: archive-*
+          # each in a folder of its own, so none can replace another
           path: archives
-          merge-multiple: true
       - name: create or update the draft release
         shell: bash
         env:
@@ -74,11 +74,11 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
-          ls -l archives
+          ls -lR archives
           archives=(
-            "archives/must-shall-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
-            "archives/must-shall-$VERSION-x86_64-pc-windows-msvc.zip"
-            "archives/must-shall-$VERSION-i686-pc-windows-msvc.zip"
+            "archives/archive-x86_64-unknown-linux-gnu/must-shall-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+            "archives/archive-x86_64-pc-windows-msvc/must-shall-$VERSION-x86_64-pc-windows-msvc.zip"
+            "archives/archive-i686-pc-windows-msvc/must-shall-$VERSION-i686-pc-windows-msvc.zip"
           )
           # exactly these, and complete: a damaged download is only a warning
           gzip --test "${archives[0]}"
@@ -100,6 +100,12 @@ jobs:
               echo "::error::release $GITHUB_REF_NAME is already published; not replacing its files"
               exit 1
             fi
+            for name in $(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name'); do
+              if [[ " ${archives[*]##*/} " != *" $name "* ]]; then
+                echo "::error::the draft has another file, $name; remove it and run this job again"
+                exit 1
+              fi
+            done
             gh release upload "$GITHUB_REF_NAME" "${archives[@]}" --clobber
           else
             gh release create "$GITHUB_REF_NAME" "${archives[@]}" --draft --verify-tag \
