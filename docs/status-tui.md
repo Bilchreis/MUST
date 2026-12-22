@@ -57,8 +57,8 @@ red, `DISABLED` grey) plus the status text, so nothing depends on the color. Wit
 with ASCII characters; in Windows Terminal and on Linux with line-drawing characters.
 
 A process that ended is marked `GONE` and removed after 60 seconds, unless pinned with
-`P`. A process is also marked when its endpoint dropped events because the TUI fell
-behind (`lagged`), could not be reached, or speaks an unsupported protocol version.
+`P`. A process is also marked when its endpoint dropped events because the TUI, or
+the endpoint itself, fell behind (`lagged`), could not be reached, or speaks an unsupported protocol version.
 
 After dropped events the TUI connects to that endpoint anew, for a snapshot of the current
 state: a second later, and at growing intervals of up to a minute while events keep being

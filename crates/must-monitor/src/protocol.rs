@@ -5,7 +5,8 @@
 //! A client opens with [`ClientMessage::Hello`]; the endpoint answers with
 //! [`ServerMessage::Welcome`] and a [`ServerMessage::Snapshot`], then streams
 //! [`ServerMessage::Event`]s, per-node [`ServerMessage::Counters`] every second, and
-//! [`ServerMessage::Lagged`] when the client fell behind and events were dropped.
+//! [`ServerMessage::Lagged`] when events were dropped, as the client
+//! or the endpoint itself fell behind.
 //!
 //! Minor versions only add optional fields, message types and event kinds. Readers
 //! ignore unknown fields, and unknown message types and event kinds parse as
@@ -103,7 +104,8 @@ pub enum ServerMessage {
         /// Messages sent per second, over the last second.
         tx_per_second: f64,
     },
-    /// This many events were dropped because the monitor did not read fast enough.
+    /// This many events were dropped because the monitor did not read fast enough, or the
+    /// endpoint fell behind a node.
     Lagged {
         /// Number of dropped events.
         dropped: u64,

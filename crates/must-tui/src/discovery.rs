@@ -164,7 +164,7 @@ struct Recovery {
     delay: Duration,
     /// When it is due, while one is.
     due: Option<Instant>,
-    /// The last loss, recovery or failed one.
+    /// The last loss or recovery.
     unstable: Instant,
 }
 
@@ -231,7 +231,7 @@ fn take(records: &mut Vec<LogRecord>, record: &LogRecord) -> bool {
         .iter()
         .position(|r| log_identity(r) == log_identity(record));
     if let Some(i) = found {
-        records.remove(i);
+        records.swap_remove(i);
     }
     found.is_some()
 }

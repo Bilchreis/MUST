@@ -149,7 +149,8 @@ client:
 - When a client with all modules activated deactivates one, `client_deactivated` without a
   module is followed by a `client_activated` for each of the others.
 - Requests that change nothing, or that were undone before the endpoint looked, are not
-  reported.
+  reported. The same goes for a client that connected and disconnected in between: its
+  messages may then be the only trace of it.
 
 `lagged` has two causes. If the monitor read too slowly, any event may be missing. Connect
 anew for a fresh snapshot, and subscribe to traffic and updates again; `logs` then repeats
