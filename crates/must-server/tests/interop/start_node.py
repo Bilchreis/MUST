@@ -75,7 +75,7 @@ def wait_until_ready(process, address, equipment_id, timeout=TIMEOUT):
             return f"the node ended with exit code {process.returncode}"
         if problem is None:
             return None
-        time.sleep(0.1)
+        time.sleep(max(0.0, min(0.1, deadline - time.monotonic())))
     return f"not ready within {timeout:g} s; last attempt: {problem}"
 
 

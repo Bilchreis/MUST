@@ -81,7 +81,7 @@ jobs:
             "archives/archive-i686-pc-windows-msvc/must-shall-$VERSION-i686-pc-windows-msvc.zip"
           )
           # exactly these, and complete: a damaged download is only a warning
-          gzip --test "${archives[0]}"
+          tar -tzf "${archives[0]}" > /dev/null
           unzip -tq "${archives[1]}"
           unzip -tq "${archives[2]}"
           if [ "$(find archives -type f | wc -l)" != "${#archives[@]}" ]; then
@@ -95,22 +95,24 @@ jobs:
             exit 1
           fi
           # a re-run replaces the archives of the existing draft, never of a published release
-          if release=$(gh release view "$GITHUB_REF_NAME" --json isDraft,assets 2> error.txt); then
-            if [ "$(jq .isDraft <<< "$release")" != true ]; then
+          # listed, as looking up a draft by its tag reports some failures as "not found"
+          releases=$(gh api --paginate "repos/$GH_REPO/releases" --jq \
+            '.[] | select(.tag_name == env.GITHUB_REF_NAME) | {draft, names: [.assets[].name]}')
+          count=$(jq -s length <<< "$releases")
+          if [ "$count" -gt 1 ]; then
+            echo "::error::there are $count releases of $GITHUB_REF_NAME; remove all but one and run this job again"
+            exit 1
+          elif [ "$count" = 1 ]; then
+            if [ "$(jq .draft <<< "$releases")" != true ]; then
               echo "::error::release $GITHUB_REF_NAME is already published; not replacing its files"
               exit 1
             fi
-            names=$(jq -r '.assets[].name' <<< "$release")
-            for name in $names; do
-              if [[ " ${archives[*]##*/} " != *" $name "* ]]; then
-                echo "::error::the draft has another file, $name; remove it and run this job again"
-                exit 1
-              fi
-            done
+            others=$(jq -r '.names - $ARGS.positional | join(", ")' --args "${archives[@]##*/}" <<< "$releases")
+            if [ -n "$others" ]; then
+              echo "::error::the draft has other files: $others; remove them and run this job again"
+              exit 1
+            fi
             gh release upload "$GITHUB_REF_NAME" "${archives[@]}" --clobber
-          elif ! grep -q "release not found" error.txt; then
-            echo "::error::looking for a release failed: $(cat error.txt)"
-            exit 1
           else
             gh release create "$GITHUB_REF_NAME" "${archives[@]}" --draft --verify-tag \
               --title "MUST $VERSION" --generate-notes

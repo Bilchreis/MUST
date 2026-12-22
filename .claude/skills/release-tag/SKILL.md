@@ -31,7 +31,8 @@ commit=$(gh api repos/Bilchreis/MUST/commits/tags/v<version> --jq .sha)
 gh run list --workflow Release --event push --commit "$commit" --json databaseId,status,headBranch
 ```
 
-Take the run whose `headBranch` is `v<version>`; others may be rehearsals. It may take a
+Take the run whose `headBranch` is `v<version>`; others may be for another tag on
+the same commit. It may take a
 few seconds to appear. Wait for that run in the background until it completes, rather than polling in the
 foreground. It runs all of CI's checks on the tagged commit, builds the archives for Linux
 x86_64 and Windows x86_64 and i686 without a cache, and creates the draft release only if
