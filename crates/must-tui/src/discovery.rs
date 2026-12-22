@@ -20,7 +20,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::app::{Effect, EndpointMsg, Msg, ProcessKey};
+use crate::app::{Effect, EndpointMsg, Msg, ProcessKey, log_identity};
 
 /// How often the registry directory is listed.
 pub const RESCAN: Duration = Duration::from_secs(1);
@@ -218,6 +218,17 @@ async fn connect_in_time(
     }
 }
 
+/// Removes one record like `record`; returns whether there was one.
+fn take(records: &mut Vec<LogRecord>, record: &LogRecord) -> bool {
+    let found = records
+        .iter()
+        .position(|r| log_identity(r) == log_identity(record));
+    if let Some(i) = found {
+        records.remove(i);
+    }
+    found.is_some()
+}
+
 /// Follows one endpoint: connects, forwards everything to the app, sends requests. After
 /// lost events it connects anew for a fresh snapshot, and then drops the old connection, so
 /// the app gets messages of one connection at a time.
@@ -246,9 +257,10 @@ where
     send(EndpointMsg::Connected { process, snapshot });
 
     let mut recovery = Recovery::new();
-    // log records from the old connection while the new one opens: they come again with its
-    // snapshot or after it, unless the endpoint no longer had them for the snapshot
+    // log records from the old connection while the new one opens
     let mut held: Vec<LogRecord> = Vec::new();
+    // those of them that were not in the new connection's snapshot: it may send them again
+    let mut repeats: Vec<LogRecord> = Vec::new();
     let send_log = |record| {
         send(EndpointMsg::Message(ServerMessage::Event(Event::Log(
             record,
@@ -262,6 +274,9 @@ where
             message = events.next() => {
                 let Ok(Some(message)) = message else { break };
                 let message = match message {
+                    ServerMessage::Event(Event::Log(record)) if take(&mut repeats, &record) => {
+                        continue;
+                    }
                     ServerMessage::Event(Event::Log(record)) if opening.is_some() => {
                         held.push(record);
                         continue;
@@ -290,11 +305,14 @@ where
                     let snapshot;
                     (_, snapshot, events, writer) = connection.into_parts();
                     recovery.recovered();
-                    let start = snapshot.logs.first().map(|record| record.time);
+                    repeats.clone_from(&held);
+                    for record in &snapshot.logs {
+                        take(&mut repeats, record);
+                    }
+                    // also the ones in the snapshot, which the app recognises: the endpoint
+                    // may no longer have had the others
                     for record in held.drain(..) {
-                        if start.is_some_and(|start| record.time < start) {
-                            send_log(record);
-                        }
+                        send_log(record);
                     }
                     // the app subscribes to traffic again
                     send(EndpointMsg::Refreshed(snapshot));
@@ -603,25 +621,34 @@ mod tests {
         old.lag().await;
         endpoint.lagged().await;
         new.open("new").await;
-        new.log("second").await;
-        endpoint.refreshed("new").await;
         endpoint.logged("second").await;
+        endpoint.refreshed("new").await;
+        // the same one from the new connection, then another one
+        new.log("second").await;
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(endpoint.to_app.try_recv().is_err());
+        new.log("second").await;
+        endpoint.logged("second").await;
 
         // the endpoint's buffer had no room for the older ones any more
         new.lag().await;
         endpoint.lagged().await;
         let mut newest = endpoint.session().await;
-        for (time, text) in [(1.0, "pushed out"), (2.0, "kept"), (3.0, "later")] {
+        // at the same time as a kept one, and one that reached the endpoint late
+        let held = [(2.0, "pushed out"), (2.0, "kept"), (1.0, "late")];
+        for (time, text) in held {
             new.log_record(record(time, text)).await;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
         newest.open_with("newest", vec![record(2.0, "kept")]).await;
-        endpoint.logged("pushed out").await;
+        for (time, text) in held {
+            let event = ServerMessage::Event(Event::Log(record(time, text)));
+            assert_eq!(endpoint.told().await, EndpointMsg::Message(event));
+        }
         endpoint.refreshed("newest").await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(endpoint.to_app.try_recv().is_err());
+        newest.log_record(record(1.0, "late")).await;
+        newest.log("new").await;
+        endpoint.logged("new").await;
         let mut new = newest;
 
         // the connection ends during an attempt

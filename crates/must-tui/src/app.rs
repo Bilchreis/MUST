@@ -1005,7 +1005,11 @@ impl Process {
 
     /// A client activated (`on`) or deactivated a module, or all with `module` `None`.
     fn activation(&mut self, node: NodeId, client: ClientId, module: Option<String>, on: bool) {
-        let Some(c) = self.client(node, client) else {
+        let Some(n) = self.nodes.get_mut(&node) else {
+            return;
+        };
+        let structure = n.info.structure.as_ref();
+        let Some(c) = n.info.clients.iter_mut().find(|c| c.id == client) else {
             return;
         };
         match (module, on) {
@@ -1020,28 +1024,20 @@ impl Process {
             (Some(m), true) => {
                 if !c.active_modules.contains(&m) {
                     c.active_modules.push(m);
+                    // in the node's order, as in a snapshot
+                    if let Some(modules) = structure.and_then(|s| s["modules"].as_object()) {
+                        c.active_modules
+                            .sort_by_cached_key(|m| modules.keys().position(|k| k == m));
+                    }
                 }
             }
             (Some(m), false) => c.active_modules.retain(|x| *x != m),
         }
     }
-
-    fn client(
-        &mut self,
-        node: NodeId,
-        client: ClientId,
-    ) -> Option<&mut must_monitor::protocol::ClientInfo> {
-        self.nodes
-            .get_mut(&node)?
-            .info
-            .clients
-            .iter_mut()
-            .find(|c| c.id == client)
-    }
 }
 
 /// All of a log record, for comparing.
-fn log_identity(record: &LogRecord) -> (u64, &str, Option<NodeId>, Option<&str>, &str) {
+pub(crate) fn log_identity(record: &LogRecord) -> (u64, &str, Option<NodeId>, Option<&str>, &str) {
     (
         record.time.to_bits(),
         &record.level,

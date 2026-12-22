@@ -846,6 +846,35 @@ fn version_error_and_unreachable_processes() {
 /// The snapshot of a new connection after lost events: stale clients go, the traffic view
 /// and the logs go on, and nothing is there twice.
 #[test]
+fn activated_modules_are_in_the_nodes_order() {
+    let mut app = app(); // cryo selected
+    let mut cryo = cryo();
+    cryo.structure = Some(json!({"modules": {"c": {}, "a": {}, "b": {}}}));
+    cryo.clients[0].active_all = false;
+    let id = cryo.clients[0].id;
+    app.update(Msg::Endpoint {
+        key: LABVIEW,
+        msg: EndpointMsg::Refreshed(Snapshot {
+            process: process("LabVIEW.exe", 4242),
+            nodes: vec![cryo],
+            logs: Vec::new(),
+        }),
+    });
+    for module in ["b", "c", "a"] {
+        app.update(Msg::Endpoint {
+            key: LABVIEW,
+            msg: EndpointMsg::Message(ServerMessage::Event(Event::ClientActivated {
+                node: 1,
+                client: id,
+                module: Some(module.into()),
+            })),
+        });
+    }
+    let node = app.selected_node().unwrap();
+    assert_eq!(node.info.clients[0].active_modules, ["c", "a", "b"]);
+}
+
+#[test]
 fn refresh_after_lost_events() {
     let mut app = app(); // cryo selected
     let subscribed = Effect::Traffic {

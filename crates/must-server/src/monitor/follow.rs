@@ -71,13 +71,13 @@ fn handle(inner: &mut Inner, node: NodeId, event: NodeEvent) {
                 active_all: false,
                 active_modules: Vec::new(),
             });
-            connected(inner, node, client);
+            connected(inner, node, &client);
         }
         NodeEvent::ClientDisconnected { id, reason } => disconnected(inner, node, id, reason),
         NodeEvent::ClientActivated { id, .. } | NodeEvent::ClientDeactivated { id, .. } => {
             // without a client in the hub, its disconnection follows
             if let Some(client) = entry.serving().and_then(|hub| hub.client(id)) {
-                activation(inner, node, client);
+                activation(inner, node, &client);
             }
         }
         NodeEvent::MessageReceived { id, line } => {
@@ -141,15 +141,15 @@ pub(super) fn reconcile(inner: &mut Inner, node: NodeId) {
     }
     for client in clients {
         if inner.nodes[&node].clients.contains_key(&client.id) {
-            activation(inner, node, client);
+            activation(inner, node, &client);
         } else {
-            connected(inner, node, client);
+            connected(inner, node, &client);
         }
     }
 }
 
 /// Announces a client that monitors do not know, then what it has activated.
-fn connected(inner: &mut Inner, node: NodeId, client: ClientInfo) {
+fn connected(inner: &mut Inner, node: NodeId, client: &ClientInfo) {
     let Some(entry) = inner.nodes.get_mut(&node) else {
         return;
     };
@@ -182,7 +182,7 @@ fn disconnected(inner: &mut Inner, node: NodeId, client: ClientId, reason: Strin
 }
 
 /// Announces what a known client activated and deactivated since monitors were told last.
-fn activation(inner: &mut Inner, node: NodeId, current: ClientInfo) {
+fn activation(inner: &mut Inner, node: NodeId, current: &ClientInfo) {
     let id = current.id;
     let Some(known) = inner
         .nodes
@@ -191,6 +191,13 @@ fn activation(inner: &mut Inner, node: NodeId, current: ClientInfo) {
     else {
         return;
     };
+    let same = |a: &ClientInfo, b: &ClientInfo| {
+        a.active_all == b.active_all && a.active_modules == b.active_modules
+    };
+    // most often, as events repeat or come late
+    if same(known, current) {
+        return;
+    }
     let before = std::mem::replace(known, current.clone());
     let activated = |module| Event::ClientActivated {
         node,
@@ -215,15 +222,17 @@ fn activation(inner: &mut Inner, node: NodeId, current: ClientInfo) {
         inner.event(deactivated(None));
         before_modules.clear();
     }
-    for module in &before_modules {
-        if !current.active_modules.contains(module) {
-            inner.event(deactivated(Some(module.clone())));
-        }
+    let now: HashSet<&String> = current.active_modules.iter().collect();
+    for module in before_modules.iter().filter(|m| !now.contains(m)) {
+        inner.event(deactivated(Some(module.clone())));
     }
-    for module in current.active_modules {
-        if !before_modules.contains(&module) {
-            inner.event(activated(Some(module)));
-        }
+    let before: HashSet<&String> = before_modules.iter().collect();
+    for module in current
+        .active_modules
+        .iter()
+        .filter(|m| !before.contains(m))
+    {
+        inner.event(activated(Some(module.clone())));
     }
 }
 
