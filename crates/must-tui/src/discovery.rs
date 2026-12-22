@@ -121,11 +121,7 @@ async fn scan(
         .collect();
     for key in vanished {
         if let Some(link) = links.remove(&key) {
-            link.task.abort();
-            let _ = tx.send(Msg::Endpoint {
-                key,
-                msg: EndpointMsg::Closed,
-            });
+            close(link, key, tx).await;
         }
     }
     // new ones
@@ -149,6 +145,17 @@ async fn scan(
         let task = tokio::spawn(follow(connect, key, tx.clone(), request_rx));
         links.insert(key, Link { requests, task });
     }
+}
+
+/// Ends the connection to a process that is gone, and only then tells the app: the task may
+/// be sending a last message.
+async fn close(link: Link, key: ProcessKey, tx: &mpsc::UnboundedSender<Msg>) {
+    link.task.abort();
+    let _ = link.task.await;
+    let _ = tx.send(Msg::Endpoint {
+        key,
+        msg: EndpointMsg::Closed,
+    });
 }
 
 /// When to connect anew after events were lost: soon, and ever later while losses go on.
@@ -259,7 +266,9 @@ where
     let mut recovery = Recovery::new();
     // log records from the old connection while the new one opens
     let mut held: Vec<LogRecord> = Vec::new();
-    // those of them that were not in the new connection's snapshot: it may send them again
+    // those of them that were not in the new connection's snapshot: it may send them again.
+    // Records made at the same time with the same text are not told apart, so one of them
+    // may be shown twice.
     let mut repeats: Vec<LogRecord> = Vec::new();
     let send_log = |record| {
         send(EndpointMsg::Message(ServerMessage::Event(Event::Log(
@@ -494,6 +503,33 @@ mod tests {
             let lagged = matches!(told, EndpointMsg::Message(ServerMessage::Lagged { .. }));
             assert!(lagged, "{told:?}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_is_the_last_message() {
+        let (tx, mut to_app) = mpsc::unbounded_channel();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let sender = tx.clone();
+        let task = tokio::spawn(async move {
+            started.send(()).unwrap();
+            // busy with a snapshot, where the task cannot be aborted
+            std::thread::sleep(Duration::from_millis(100));
+            let msg = EndpointMsg::Refreshed(Snapshot::default());
+            sender.send(Msg::Endpoint { key: KEY, msg }).unwrap();
+            Outcome::Closed
+        });
+        running.await.unwrap();
+        let requests = mpsc::unbounded_channel().0;
+        close(Link { requests, task }, KEY, &tx).await;
+        drop(tx);
+        let mut told = Vec::new();
+        while let Some(Msg::Endpoint { msg, .. }) = to_app.recv().await {
+            told.push(msg);
+        }
+        assert!(matches!(
+            told[..],
+            [EndpointMsg::Refreshed(_), EndpointMsg::Closed]
+        ));
     }
 
     #[tokio::test(start_paused = true)]
