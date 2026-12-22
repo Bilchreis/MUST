@@ -107,3 +107,19 @@ gh workflow run Performance -f baseline=v0.3.1 -f candidate=my-branch
 ```
 
 The report is in the run's summary, and with all samples and logs in its artifact `performance-report`, kept for 30 days (or less, if the repository's limit is lower). Copy what matters into the pull request or issue before that.
+
+### First results
+
+v0.3.1 against this change, by the workflow (GitHub runner, 4 CPUs of an AMD EPYC 9V74, ten pairs), medians of the baseline and the change:
+
+| | fanout, 1 subscriber | fanout, 16 subscribers | 8 stalled snapshot readers |
+|---|---|---|---|
+| latency p50 | 39 µs, −1.2 % | 97 µs, −0.1 % | 45 µs, +0.7 % |
+| latency p95 | 48 µs, +1.0 % | 132 µs, +0.5 % | 58 µs, +1.7 % |
+| latency p99 | 60 µs, −0.4 % | 147 µs, +1.2 % | 76 µs, +35 % ⚠ |
+| throughput | 164k/s, −2.4 % | 502k/s, −0.1 % | |
+| peak memory | 18 MiB, +1.5 % | 56 MiB, +1.0 % | 25 MiB, +0.7 % |
+
+The flag is noise: in single runs of both versions, this p99 is either about 0.075 ms or 0.09 to 0.3 ms.
+
+The same commit on both sides, on a laptop: with five pairs on all cores, which are not equally fast, four values were flagged. With ten pairs on equal cores (`taskset -c 0-7 bench/compare.py ...`) none was, although single p99 values still varied up to 20-fold.

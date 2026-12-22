@@ -8,5 +8,5 @@
 
 ## 2. Verification and documentation
 
-- [ ] 2.1 Run `cargo test --manifest-path bench/loadgen/Cargo.toml`, both Windows smoke jobs and a Linux same-revision control followed by a release comparison.
-- [ ] 2.2 Document reproduction commands, retention, workload constants and initial results in bench/README.md.
+- [x] 2.1 Run `cargo test --manifest-path bench/loadgen/Cargo.toml`, both Windows smoke jobs and a Linux same-revision control followed by a release comparison.
+- [x] 2.2 Document reproduction commands, retention, workload constants and initial results in bench/README.md.
