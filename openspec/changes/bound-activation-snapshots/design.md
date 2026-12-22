@@ -2,22 +2,20 @@
 
 ## Context
 
-Hub::activate skips empty cache slots and builds an entire snapshot under the connections mutex. A slow reader can retain many large reports before backpressure starts.
-
-must-server runtime, TCP and WebSocket clients, including polling hosts with startup reads disabled.
+The request loop applies backpressure between requests. A single activation can enqueue a whole encoded snapshot while holding the connections lock. The current reply contract permits this overshoot.
 
 ## Goals / Non-Goals
 
-Complete global and module snapshots from cache, represent missing values explicitly and pace initial delivery within the outgoing budget.
+Limit encoded activation output and move formatting outside the global lock while preserving every report and live update.
 
-Independent. Preserve module scope, constant exclusion and existing reply and live overflow rules.
+Follow complete-activation-reports and track-scalability-regressions. Measure stalled activation before changing the writer. Keep ordinary replies and unsolicited overflow policy unchanged.
 
 ## Decisions
 
-Capture an ordered list of shared cache entries and register the subscription in one critical section. Enqueue a snapshot cursor before subsequent live events. Let the writer advance it outside the lock and serialize one record at a time.
+Capture ordered shared cache references and empty slots while registering the subscription under the same lock. Insert a single cursor into the outgoing FIFO before releasing it. Let the writer format one report at a time outside the lock and finish with active. Queue live events after the cursor under their existing budget.
 
-Account for pending activation until the writer finishes so pipelined requests cannot accumulate cursors. Keep live updates separately budgeted in FIFO order. Release references on disconnect or shutdown.
+Block further request admission on this connection until cursor completion. Account each transmitted line including active through the normal MessageSent and counter path. Release the cursor and wake waiters on failure, shutdown or cancellation. Never await capacity under the lock.
 
 ## Risks / Trade-offs
 
-Shared references can pin an older cache generation. Measure retained bytes separately from encoded queue bytes. Never await capacity under the hub lock.
+The encoded bound excludes shared cache references. A stalled client can pin an entire older generation. Measure retained bytes and process RSS independently and revisit the design if the benchmark shows no benefit.

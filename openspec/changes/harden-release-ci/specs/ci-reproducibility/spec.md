@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The release job depends on version and distribution checks alone. Cargo can update the lockfile and interop startup depends on a fixed sleep. CI and release workflows, xtask child builds and Python interop environment.
+Keep builds reproducible from committed dependency selections and diagnose interoperability startup failures consistently.
 
 ## ADDED Requirements
 

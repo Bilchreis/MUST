@@ -40,4 +40,18 @@ Planned, not started yet:
 - `add-node-config-files` – nodes built from TOML config files out of registered module
   types, with templates for many modules of one type (`must-config`)
 
+Review follow-ups, planned as separate changes
+
+- `complete-activation-reports` covers missing values during startup.
+- `reset-identification-state` resets logging and activation together.
+- `enforce-parameter-limits` checks known limits and exact integer bounds.
+- `synchronize-client-state` follows the identification reset and restores monitor
+  state after missed events.
+- `harden-release-ci` gates draft releases on checks of the tagged commit.
+- `track-scalability-regressions` compares fan-out and stalled activations.
+- `bound-activation-snapshots` follows activation reports and benchmarking to
+  limit encoded output while preserving message order.
+
+Further runtime optimizations depend on benchmark evidence.
+
 SHALL's client library (`SECoP_C_*`) is out of scope.

@@ -1,12 +1,12 @@
 # Tasks
 
-## 1. Preparation and implementation
+## 1. Implementation
 
-- [ ] 1.1 Test global and per-module logging, repeated IDN and isolation of a second connection.
-- [ ] 1.2 Implement reset and balanced logging accounting, then cover global activation followed by module exclusion and reactivation.
+- [ ] 1.1 Record connection time in runtime/mod.rs and test projections for all, exclusions, reactivation and no subscriptions.
+- [ ] 1.2 Implement reconciliation in monitor/mod.rs and follow.rs. Force lag, a lost disconnect and a delayed old event in tests/monitor.rs and compare fresh snapshots and live state.
+- [ ] 1.3 Update must-tui/src/app.rs and connection handling. Simulate sustained lag with controlled time, retained subscriptions and repeated log history.
 
-## 2. Integration and verification
+## 2. Verification and documentation
 
-- [ ] 2.1 Reconcile endpoint and TUI state on lag and reconnect. Force dropped disconnects and verify fresh snapshots against the Hub.
-- [ ] 2.2 Update monitoring protocol examples and exercise Unix sockets and Windows named pipes.
-- [ ] 2.3 Verify the affected checks on Linux x86_64, Windows x86_64 and Windows i686, recording any platform-specific limitations.
+- [ ] 2.1 Run `cargo test -p must-server --test monitor` and `cargo test -p must-tui`. Exercise Unix sockets and both Windows named-pipe targets.
+- [ ] 2.2 Document the event sequence, reconnect behavior and snapshot semantics in docs/monitoring-protocol.md.

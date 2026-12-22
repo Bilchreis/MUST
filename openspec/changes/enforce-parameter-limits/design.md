@@ -2,22 +2,22 @@
 
 ## Context
 
-A constant target_max can be absent from the cache. A queued write can also outlive the bounds used at receipt. Integer comparisons through f64 lose distinctions above 2⁵³.
-
-must-types decoding, must-server model and actor, callback and polling hosts. Hosts may see errors until limits arrive.
+The cache omits constants, queued work can outlive a limit update and f64 comparisons collapse adjacent large integers.
 
 ## Goals / Non-Goals
 
-Validate change and parameter check at receipt and dispatch. Reject unavailable declared bounds and compare transported integers exactly.
+Enforce known limits on change and parameter check, including at handler dispatch. Compare transported integers exactly.
 
-Independent. Keep report decoding permissive and preserve constant reads.
+Preserve unseeded polling hosts, the public Rust DynLimits fields and the C ABI. A stricter policy for unavailable bounds requires a separate compatibility decision.
 
 ## Decisions
 
-Resolve constants from ParameterModel and all remaining bounds under one cache read guard. Share validation between request_value and the actor before handler entry. Drop guards before awaiting hardware. A later concurrent hardware change remains the handler’s responsibility.
+Resolve constant postfix parameters from the model. Read all remaining bounds under one cache guard per validation and release before any await. Validate the typed value again at actor entry. Apply existing writable and checkable checks first.
 
-Keep int and scaled bounds typed as i64 through DynLimits, including tuple endpoints. Preserve floating-point semantics for doubles. Check public Rust callers for migration needs.
+Polling C modules run concurrently and skip startup reads. A host may never publish a bound. Keep the existing fallback for missing or failed readings. Hosts must enforce hardware interlocks and coordinate in-flight changes, including between dispatch and getStoredCommand. No serialization or automatic hardware read is introduced.
+
+Keep the public f64 DynLimits interface for callers with floating bounds. Add an exact typed validation path for integer and scaled postfix values including tuple endpoints. Compare static bounds as i64 and avoid rounding the integer operand even on the legacy path. Preserve report decoding.
 
 ## Risks / Trade-offs
 
-A missing bound blocks a previously accepted write. Name the missing accessible in the error and document how polling hosts seed it.
+An unavailable bound offers no protection. Document the gap and test recovery. Rechecking cannot order concurrent handlers or undo a dispatched operation.

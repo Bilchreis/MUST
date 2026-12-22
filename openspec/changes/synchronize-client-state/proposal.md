@@ -2,11 +2,11 @@
 
 ## Why
 
-Identification leaves logging enabled. The monitor reconstructs subscriptions from events and loses module exclusions or missed transitions.
+The endpoint and TUI each replay activation events. Neither can subtract one module from active_all and a dropped disconnect can persist indefinitely.
 
 ## What Changes
 
-Reset subscriptions and remote logging together. Make live monitor state and fresh snapshots agree after resets, partial deactivation and event loss.
+Report effective module subscriptions and recover client state after lag with the existing monitoring protocol.
 
 ## Capabilities
 
@@ -16,11 +16,9 @@ None.
 
 ### Modified Capabilities
 
-- `sec-node-protocol` — Identification clears remote logging.
-- `node-monitoring-endpoint` — Effective client subscriptions.
+- `node-monitoring-endpoint` — Snapshot on connect, Event stream
+- `status-tui` — Lag and connection problems are visible
 
 ## Impact
 
-Hub, monitoring endpoint, must-monitor and TUI. Keep existing clients compatible.
-
-Follow bound-activation-snapshots. Preserve previously queued output and the identification reply format.
+Build on reset-identification-state for reset tests. No dependence on activation streaming. No mandatory wire format upgrade.

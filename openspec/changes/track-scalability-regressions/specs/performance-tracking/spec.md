@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Add scheduled and manual benchmarks with reproducible baselines, retained raw results and advisory regression reports. bench host, loadgen, benchmark documentation and a dedicated workflow.
+Provide comparable measurements of server scalability over time and retain the evidence needed to investigate regressions.
 
 ## ADDED Requirements
 
@@ -19,3 +19,7 @@ Scheduled and manual runs SHALL retain raw samples, workload and environment met
 
 - **WHEN** a workload lacks matching data
 - **THEN** the report marks it unpaired and preserves samples without declaring a pass
+
+#### Scenario: Scheduled baseline
+- **WHEN** the weekly comparison finds a published stable release
+- **THEN** it SHALL use the latest such release and the default branch commit with one identical harness for both libraries and retain their raw measurements as workflow artifacts

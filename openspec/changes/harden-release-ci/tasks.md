@@ -1,12 +1,12 @@
 # Tasks
 
-## 1. Preparation and implementation
+## 1. Implementation
 
-- [ ] 1.1 Factor shared checks and verify the tag SHA and all three distribution targets feed the draft gate.
-- [ ] 1.2 Enforce locked builds including xtask subprocesses and test a stale lockfile on a disposable copy.
+- [ ] 1.1 Refactor .github/workflows/ci.yml and release.yml. Test success, failure and skipped prerequisites, exact SHA selection, cache settings and artifact handoff.
+- [ ] 1.2 Audit pages.yml, .cargo/config.toml and xtask/src/main.rs. Run `cargo xtask dist` and `cargo xtask check` and confirm a stale manifest fails in a disposable copy without changing Cargo.lock.
+- [ ] 1.3 Constrain both pip installs, run `python -m pip check`, and exercise delayed startup and early process exit with captured diagnostics.
 
-## 2. Integration and verification
+## 2. Verification and documentation
 
-- [ ] 2.1 Pin Python dependencies, replace sleep with bounded identification checks and preserve node logs on failure.
-- [ ] 2.2 Validate workflow syntax and simulate failing, skipped and successful prerequisites without publishing. Document dependency refresh and coverage review.
-- [ ] 2.3 Verify the affected checks on Linux x86_64, Windows x86_64 and Windows i686, recording any platform-specific limitations.
+- [ ] 2.1 Run `actionlint` and workflow_dispatch rehearsals with passing and failing gates and no publishing permission. Verify all three targets and absence of duplicate tag CI.
+- [ ] 2.2 Update docs/releasing.md and .claude/skills/release-tag/SKILL.md with the gate, rehearsal and dependency refresh procedure.

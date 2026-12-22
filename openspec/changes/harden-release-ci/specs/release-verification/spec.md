@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The release job depends on version and distribution checks alone. Cargo can update the lockfile and interop startup depends on a fixed sleep. CI and release workflows, xtask child builds and Python interop environment.
+Ensure each draft release contains tested distributions built from the same verified tag revision.
 
 ## ADDED Requirements
 
@@ -19,3 +19,7 @@ The release workflow SHALL create a draft only after version, lint, documentatio
 
 - **WHEN** all required checks pass for the tag
 - **THEN** the three checked distributions are attached to a draft awaiting manual publication
+
+#### Scenario: Rehearsal or skipped prerequisite
+- **WHEN** a manual rehearsal succeeds or a required tag check is skipped
+- **THEN** no draft is created and the summary identifies the gate outcome

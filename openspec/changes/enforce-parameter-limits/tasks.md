@@ -1,12 +1,12 @@
 # Tasks
 
-## 1. Preparation and implementation
+## 1. Implementation
 
-- [ ] 1.1 Add failing cases for constant, missing, failed and recovered bounds, including one-sided and tuple limits.
-- [ ] 1.2 Replace lossy comparisons and test adjacent values around ±2⁵³ and i64 endpoints in both request and report modes.
+- [ ] 1.1 Add adjacent integer tests in must-types/src/value/tests.rs at ±2⁵³ and both i64 endpoints, including scaled transport, tuples and permissive reports.
+- [ ] 1.2 Update value/decode.rs and the model resolver. Verify a downstream DynLimits struct literal still compiles and run `cargo test -p must-types`.
+- [ ] 1.3 Share validation in runtime/connection.rs and actor.rs. Use a blocked serial actor in protocol.rs and check.rs to prove rejected requests never reach handlers.
 
-## 2. Integration and verification
+## 2. Verification and documentation
 
-- [ ] 2.1 Wire the shared resolver into change and check. Use a blocked actor and two clients to prove invalid queued jobs never reach the handler.
-- [ ] 2.2 Exercise both C dispatch modes and document the new error behavior.
-- [ ] 2.3 Verify the affected checks on Linux x86_64, Windows x86_64 and Windows i686, recording any platform-specific limitations.
+- [ ] 2.1 Exercise callback and polling hosts with polling disabled, delayed or errored bounds, recovery and overlapping changes. Run `cargo test -p must-server --test protocol --test check` and `cargo test -p must-ffi`. Check Linux x86_64 and Windows x86_64 and i686 in CI.
+- [ ] 2.2 Explain host responsibility, current fallback and constant bounds in COMPATIBILITY.md.

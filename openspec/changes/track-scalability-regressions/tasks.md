@@ -1,12 +1,12 @@
 # Tasks
 
-## 1. Preparation and implementation
+## 1. Implementation
 
-- [ ] 1.1 Add deterministic workload definitions, correctness checks, warmup and machine-readable samples to bench.
-- [ ] 1.2 Implement paired comparison and fixture tests for regressions, missing samples and incompatible environments.
+- [ ] 1.1 Separate library selection from harness compilation in bench/run.sh. Verify both processes load their named library with identical harness hashes.
+- [ ] 1.2 Add bounded fan-out and stalled-reader cases in bench/loadgen and bench_host.c. Validate message counts and timed cleanup on failure.
+- [ ] 1.3 Implement paired reports and fixture tests for noise, regression, missing baseline and incompatible samples. Add weekly and manual workflows with artifact upload on failure.
 
-## 2. Integration and verification
+## 2. Verification and documentation
 
-- [ ] 2.1 Schedule bounded runs with manual revision selection, cleanup and artifact upload even on failure. Smoke-test Windows x64 and i686.
-- [ ] 2.2 Publish a first baseline and document local reproduction, variance thresholds and interpretation.
-- [ ] 2.3 Verify the affected checks on Linux x86_64, Windows x86_64 and Windows i686, recording any platform-specific limitations.
+- [ ] 2.1 Run `cargo test --manifest-path bench/loadgen/Cargo.toml`, both Windows smoke jobs and a Linux same-revision control followed by a release comparison.
+- [ ] 2.2 Document reproduction commands, retention, workload constants and initial results in bench/README.md.

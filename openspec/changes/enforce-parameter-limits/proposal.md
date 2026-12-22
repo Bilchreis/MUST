@@ -2,11 +2,11 @@
 
 ## Why
 
-A constant target_max can be absent from the cache. A queued write can also outlive the bounds used at receipt. Integer comparisons through f64 lose distinctions above 2⁵³.
+The cache omits constants, queued work can outlive a limit update and f64 comparisons collapse adjacent large integers.
 
 ## What Changes
 
-Validate change and parameter check at receipt and dispatch. Reject unavailable declared bounds and compare transported integers exactly.
+Enforce known limits on change and parameter check, including at handler dispatch. Compare transported integers exactly.
 
 ## Capabilities
 
@@ -16,11 +16,9 @@ None.
 
 ### Modified Capabilities
 
-- `sec-node-protocol` — Validation of declared bounds.
-- `secop-values` — Exact transported integer comparisons.
+- `sec-node-protocol` — Change, Check
+- `secop-values` — Numeric values, Dynamic limits
 
 ## Impact
 
-must-types decoding, must-server model and actor, callback and polling hosts. Hosts may see errors until limits arrive.
-
-Independent. Keep report decoding permissive and preserve constant reads.
+Preserve unseeded polling hosts, the public Rust DynLimits fields and the C ABI. A stricter policy for unavailable bounds requires a separate compatibility decision.
