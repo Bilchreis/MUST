@@ -14,7 +14,7 @@ use std::pin::pin;
 use std::time::Duration;
 
 use must_monitor::client::{self, ClientError, Connection, Options};
-use must_monitor::protocol::{Event, NodeId, ServerMessage};
+use must_monitor::protocol::{Event, LogRecord, NodeId, ServerMessage};
 use must_monitor::registry::{EndpointStatus, Registration};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -247,8 +247,13 @@ where
 
     let mut recovery = Recovery::new();
     // log records from the old connection while the new one opens: they come again with its
-    // snapshot or after it
-    let mut held = Vec::new();
+    // snapshot or after it, unless the endpoint no longer had them for the snapshot
+    let mut held: Vec<LogRecord> = Vec::new();
+    let send_log = |record| {
+        send(EndpointMsg::Message(ServerMessage::Event(Event::Log(
+            record,
+        ))))
+    };
     // the new connection being opened
     let mut opening = pin!(None);
     // `Events::next` is cancellation safe, so the other branches may interrupt a read
@@ -256,10 +261,13 @@ where
         tokio::select! {
             message = events.next() => {
                 let Ok(Some(message)) = message else { break };
-                if matches!(message, ServerMessage::Event(Event::Log(_))) && opening.is_some() {
-                    held.push(message);
-                    continue;
-                }
+                let message = match message {
+                    ServerMessage::Event(Event::Log(record)) if opening.is_some() => {
+                        held.push(record);
+                        continue;
+                    }
+                    other => other,
+                };
                 // what is lost while the new connection opens is in its snapshot
                 if matches!(message, ServerMessage::Lagged { .. }) && opening.is_none() {
                     recovery.lost();
@@ -282,21 +290,26 @@ where
                     let snapshot;
                     (_, snapshot, events, writer) = connection.into_parts();
                     recovery.recovered();
-                    held.clear();
+                    let start = snapshot.logs.first().map(|record| record.time);
+                    for record in held.drain(..) {
+                        if start.is_some_and(|start| record.time < start) {
+                            send_log(record);
+                        }
+                    }
                     // the app subscribes to traffic again
                     send(EndpointMsg::Refreshed(snapshot));
                 } else {
                     // the old connection goes on
                     recovery.plan();
-                    for message in held.drain(..) {
-                        send(EndpointMsg::Message(message));
+                    for record in held.drain(..) {
+                        send_log(record);
                     }
                 }
             }
         }
     }
-    for message in held {
-        send(EndpointMsg::Message(message));
+    for record in held {
+        send_log(record);
     }
     send(EndpointMsg::Closed);
     Outcome::Closed
@@ -306,7 +319,7 @@ where
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use must_monitor::protocol::{ClientMessage, LogRecord, ProcessInfo, Snapshot, to_line};
+    use must_monitor::protocol::{ClientMessage, ProcessInfo, Snapshot, to_line};
     use must_monitor::transport::Stream;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
 
@@ -328,6 +341,10 @@ mod tests {
         }
 
         async fn open(&mut self, name: &str) {
+            self.open_with(name, Vec::new()).await;
+        }
+
+        async fn open_with(&mut self, name: &str, logs: Vec<LogRecord>) {
             let process = ProcessInfo {
                 name: name.into(),
                 ..ProcessInfo::default()
@@ -339,6 +356,7 @@ mod tests {
             .await;
             let snapshot = Snapshot {
                 process,
+                logs,
                 ..Snapshot::default()
             };
             self.send(&ServerMessage::Snapshot(snapshot)).await;
@@ -352,6 +370,10 @@ mod tests {
             self.send(&log(text)).await;
         }
 
+        async fn log_record(&mut self, record: LogRecord) {
+            self.send(&ServerMessage::Event(Event::Log(record))).await;
+        }
+
         async fn request(&mut self) -> Option<ClientMessage> {
             let mut line = String::new();
             let n = self.stream.read_line(&mut line).await.unwrap();
@@ -359,14 +381,18 @@ mod tests {
         }
     }
 
-    fn log(text: &str) -> ServerMessage {
-        ServerMessage::Event(Event::Log(LogRecord {
-            time: 1.0,
+    fn record(time: f64, text: &str) -> LogRecord {
+        LogRecord {
+            time,
             level: "INFO".into(),
             node: None,
             module: None,
             message: text.into(),
-        }))
+        }
+    }
+
+    fn log(text: &str) -> ServerMessage {
+        ServerMessage::Event(Event::Log(record(1.0, text)))
     }
 
     struct Endpoint {
@@ -582,6 +608,21 @@ mod tests {
         endpoint.logged("second").await;
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(endpoint.to_app.try_recv().is_err());
+
+        // the endpoint's buffer had no room for the older ones any more
+        new.lag().await;
+        endpoint.lagged().await;
+        let mut newest = endpoint.session().await;
+        for (time, text) in [(1.0, "pushed out"), (2.0, "kept"), (3.0, "later")] {
+            new.log_record(record(time, text)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        newest.open_with("newest", vec![record(2.0, "kept")]).await;
+        endpoint.logged("pushed out").await;
+        endpoint.refreshed("newest").await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(endpoint.to_app.try_recv().is_err());
+        let mut new = newest;
 
         // the connection ends during an attempt
         new.lag().await;

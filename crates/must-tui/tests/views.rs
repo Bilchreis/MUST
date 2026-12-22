@@ -936,6 +936,26 @@ fn refresh_after_lost_events() {
     assert_eq!(app.selected_node().unwrap().rx_per_second, 0.0);
 }
 
+/// A record held back during a refresh of one process arrives after newer ones of another.
+#[test]
+fn late_log_records_are_sorted_in() {
+    let mut app = app();
+    for (key, time, text) in [(PYTHON, NOW + 2.0, "newer"), (LABVIEW, NOW + 1.0, "late")] {
+        let record = log(time, "INFO", None, None, text);
+        app.update(Msg::Endpoint {
+            key,
+            msg: EndpointMsg::Message(ServerMessage::Event(Event::Log(record))),
+        });
+    }
+    press(&mut app, KeyCode::Char('4'));
+    let logs = app.visible_logs();
+    let last: Vec<&str> = logs[logs.len() - 2..]
+        .iter()
+        .map(|l| l.record.message.as_str())
+        .collect();
+    assert_eq!(last, ["late", "newer"]);
+}
+
 #[test]
 fn help_lists_all_bindings() {
     let mut app = app();

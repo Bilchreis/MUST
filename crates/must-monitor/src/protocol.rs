@@ -206,7 +206,7 @@ pub struct ClientInfo {
     pub peer: String,
     /// When it connected, as UNIX time in seconds.
     pub connected_at: f64,
-    /// Whether the client activated the whole node, and no module was deactivated since.
+    /// Whether the client activated the whole node, and no module is deactivated.
     pub active_all: bool,
     /// Unless `active_all`, every module whose updates it gets, however activated.
     pub active_modules: Vec<String>,

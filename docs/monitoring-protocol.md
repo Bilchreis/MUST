@@ -101,10 +101,10 @@ Each node in the snapshot:
 | `log_file` | the path of the log file the node writes now (see [log-files.md](log-files.md)); absent while file logging is off, not yet started or stopped after an error (1.1) |
 
 `connected_at` is the time the client connected, also if the monitor connected later.
-`active_all` is true if the client activated the whole node and has not deactivated a
-module since. Otherwise `active_modules` lists every module whose updates it gets, in the
-order of the structure report, whether it activated them one by one or the whole node
-without some. The snapshot shows the clients as they are when it is made, whatever events were lost before.
+`active_all` is true if the client activated the whole node and no module is deactivated.
+Otherwise `active_modules` lists every module whose updates it gets, in the order of the
+structure report, whether it activated them one by one or the whole node without some. The
+snapshot shows the clients as they are when it is made, whatever events were lost before.
 
 `logs` holds up to the 2000 most recent log records `{time, level, node, module, message}`.
 

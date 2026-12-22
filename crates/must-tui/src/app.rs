@@ -745,7 +745,7 @@ impl App {
                 if let Some(process) = self.processes.get_mut(&key) {
                     match message {
                         ServerMessage::Event(Event::Log(record)) => {
-                            push_bounded(&mut self.logs, LogLine { key, record }, LOG_CAPACITY);
+                            self.add_log(LogLine { key, record });
                         }
                         other => process.apply(other),
                     }
@@ -822,6 +822,20 @@ impl App {
         // a reconnect loses any traffic subscription
         if self.traffic_node.is_some_and(|(k, _)| k == key) {
             self.traffic_node = None;
+        }
+    }
+
+    /// Adds a log record by its time: one held back during a refresh comes late.
+    fn add_log(&mut self, line: LogLine) {
+        let later = self
+            .logs
+            .iter()
+            .rev()
+            .take_while(|l| l.record.time > line.record.time)
+            .count();
+        self.logs.insert(self.logs.len() - later, line);
+        if self.logs.len() > LOG_CAPACITY {
+            self.logs.pop_front();
         }
     }
 
