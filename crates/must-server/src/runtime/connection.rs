@@ -152,7 +152,11 @@ impl Sink {
                 let _ = tokio::time::timeout(Duration::from_secs(1), async {
                     // on its own, as the close frame is refused when the client closed already
                     sent = sink.flush().await.is_ok();
-                    if sent && sink.send(Message::Close(Some(frame))).await.is_ok() {
+                    if !sent {
+                        // a line that came after the client's close is refused, and the
+                        // answer to the close is still to be sent
+                        let _ = sink.flush().await;
+                    } else if sink.send(Message::Close(Some(frame))).await.is_ok() {
                         let _ = sink.close().await;
                     }
                 })

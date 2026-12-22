@@ -420,3 +420,27 @@ async fn client_closes_without_reading() {
     c.send_frame(0x88, &1000u16.to_be_bytes()).await;
     announced_until_the_end(&mut events).await;
 }
+
+/// A close is answered, also when the node is in the middle of sending many small lines.
+#[tokio::test(flavor = "multi_thread")]
+async fn close_during_a_snapshot_is_answered() {
+    let mut module = Module::new("many", "small values").interface_classes([]);
+    for i in 0..200 {
+        let info = DataInfo::string().build().unwrap();
+        let parameter = Parameter::new(&format!("p{i}"), info, "text")
+            .cached()
+            .initial_value(Value::String("x".into()));
+        module = module.parameter(parameter).unwrap();
+    }
+    let n = node(Arc::new(Sim::default())).module(module).unwrap();
+    let n = n.build().unwrap().spawn(&Handle::current()).unwrap();
+    for _ in 0..200 {
+        let mut c = WsClient::connect(&n).await;
+        let mut events = n.subscribe();
+        c.send("activate many").await;
+        let mut received = vec![c.message().await];
+        c.send_frame(0x88, &1000u16.to_be_bytes()).await;
+        received.extend(c.rest().await);
+        assert_same(&announced_until_the_end(&mut events).await, &received);
+    }
+}
