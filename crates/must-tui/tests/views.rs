@@ -843,6 +843,77 @@ fn version_error_and_unreachable_processes() {
     assert!(screen(&app, 100, 10).contains("lagged: 17 events dropped"));
 }
 
+/// The snapshot of a new connection after lost events: stale clients go, the traffic view
+/// and the logs go on, and nothing is there twice.
+#[test]
+fn refresh_after_lost_events() {
+    let mut app = app(); // cryo selected
+    let subscribed = Effect::Traffic {
+        key: LABVIEW,
+        node: 1,
+        enabled: true,
+    };
+    let effects = press(&mut app, KeyCode::Char('3'));
+    assert!(effects.contains(&subscribed), "{effects:?}");
+    app.update(message(1, Direction::Received, NOW, "read t1:value"));
+    let event = |event| Msg::Endpoint {
+        key: LABVIEW,
+        msg: EndpointMsg::Message(ServerMessage::Event(event)),
+    };
+    // two equal records, received live
+    let twice = log(NOW, "INFO", Some(1), None, "twice");
+    for _ in 0..2 {
+        app.update(event(Event::Log(twice.clone())));
+    }
+    app.update(Msg::Endpoint {
+        key: LABVIEW,
+        msg: EndpointMsg::Message(ServerMessage::Lagged { dropped: 17 }),
+    });
+    assert_eq!(app.visible_logs().len(), 7);
+
+    // the endpoint's buffer no longer has the oldest records
+    let mut cryo = cryo();
+    cryo.clients[0].id = 99;
+    let missed = log(NOW - 1.0, "INFO", Some(1), None, "missed");
+    let snapshot = Snapshot {
+        process: process("LabVIEW.exe", 4242),
+        nodes: vec![cryo],
+        logs: vec![
+            log(NOW - 20.0, "ERROR", Some(2), None, "no datainfo"),
+            missed,
+            twice.clone(),
+            twice,
+        ],
+    };
+    for _ in 0..2 {
+        let msg = connected(LABVIEW, snapshot.process.clone(), snapshot.clone());
+        assert_eq!(app.update(msg), std::slice::from_ref(&subscribed));
+        let node = app.selected_node().unwrap();
+        assert_eq!(node.info.clients.len(), 1);
+        assert_eq!(node.info.clients[0].id, 99);
+        assert_eq!(app.visible_traffic().len(), 1);
+        assert_eq!(node.rx_per_second, 2.0);
+        let logs: Vec<&str> = app
+            .visible_logs()
+            .iter()
+            .map(|l| l.record.message.as_str())
+            .collect();
+        let expected = [
+            "library started",
+            "reading value failed",
+            "sensor disconnected",
+            "python node error",
+            "no datainfo",
+            "missed",
+            "twice",
+            "twice",
+        ];
+        assert_eq!(logs, expected);
+    }
+    press(&mut app, KeyCode::Char('1'));
+    assert!(screen(&app, 100, 10).contains("lagged: 17 events dropped"));
+}
+
 #[test]
 fn help_lists_all_bindings() {
     let mut app = app();

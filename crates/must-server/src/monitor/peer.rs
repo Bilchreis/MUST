@@ -22,7 +22,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use super::Shared;
+use super::{Shared, follow};
 
 /// Messages a monitor may have queued before the oldest are dropped.
 const QUEUE_CAPACITY: usize = 4096;
@@ -48,7 +48,7 @@ pub(super) struct Peer {
 }
 
 impl Peer {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             state: Mutex::new(PeerState::default()),
             ready: Notify::new(),
@@ -111,7 +111,7 @@ impl Peer {
     }
 
     /// The next message to write: a `lagged` notice first if messages were dropped.
-    fn next(&self) -> Option<ServerMessage> {
+    pub(super) fn next(&self) -> Option<ServerMessage> {
         let mut state = self.lock();
         if state.dropped > 0 {
             let dropped = std::mem::take(&mut state.dropped);
@@ -238,10 +238,15 @@ async fn serve(shared: Arc<Shared>, stream: Stream, shutdown: CancellationToken)
     let interval = Duration::from_secs_f64(update_interval.unwrap_or(1.0).clamp(0.1, 60.0));
 
     // welcome and snapshot are queued, and the monitor registered, under the lock that
-    // event producers take: nothing is missed or seen twice
+    // event producers take: nothing is missed or seen twice. The clients are compared with
+    // the nodes first, so that the monitors already connected keep the same state
     let peer = Arc::new(Peer::new());
     {
         let mut inner = shared.lock();
+        let nodes: Vec<NodeId> = inner.nodes.keys().copied().collect();
+        for node in nodes {
+            follow::reconcile(&mut inner, node);
+        }
         peer.push(ServerMessage::Welcome {
             version: protocol_version(),
             process: shared.process.clone(),

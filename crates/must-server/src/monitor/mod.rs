@@ -38,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use logs::{LogLayer, install_log_capture, log_layer};
 
-use crate::runtime::{CacheEntry, RunningNode};
+use crate::runtime::{CacheEntry, Hub, RunningNode};
 
 /// Environment variable that turns monitoring off with `0`.
 pub const ENABLE_VARIABLE: &str = "MUST_MONITOR";
@@ -88,7 +88,11 @@ struct NodeEntry {
     messages: Vec<String>,
     running: Option<RunningNode>,
     address: Option<String>,
+    /// The clients as monitors know them; the hub has the truth (see [`follow`]).
     clients: IndexMap<ClientId, ClientInfo>,
+    /// Clients up to this id were compared with the hub: one that is not in `clients` is
+    /// gone, and events about it are outdated.
+    compared_to: ClientId,
     /// Messages received and sent, and their values one counter period ago.
     rx: u64,
     tx: u64,
@@ -98,8 +102,17 @@ struct NodeEntry {
     follower: Option<tokio::task::AbortHandle>,
 }
 
+impl NodeEntry {
+    /// The hub of a node that serves clients.
+    fn serving(&self) -> Option<Arc<Hub>> {
+        let node = self.running.as_ref()?;
+        (self.state == NodeState::Running).then(|| Arc::clone(node.hub()))
+    }
+}
+
 /// State shared by the endpoint's tasks, guarded by one lock that is held only briefly
-/// and never while calling out or logging.
+/// and never while calling out or logging. A hub's locks may be taken while holding it,
+/// never the other way round.
 struct Inner {
     next_node: NodeId,
     nodes: IndexMap<NodeId, NodeEntry>,
@@ -379,6 +392,7 @@ fn new_entry(equipment_id: &str, context: Option<&str>, state: NodeState) -> Nod
         running: None,
         address: None,
         clients: IndexMap::new(),
+        compared_to: 0,
         rx: 0,
         tx: 0,
         last_rx: 0,
@@ -412,6 +426,8 @@ fn attach(m: &Monitor, id: NodeId, node: &RunningNode, messages: Vec<String>) {
         structure,
         messages,
     });
+    // clients that connected before their events could be handled
+    follow::reconcile(&mut inner, id);
 }
 
 /// Registers a node started through the Rust API; returns its monitor id.

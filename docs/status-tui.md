@@ -60,6 +60,11 @@ A process that ended is marked `GONE` and removed after 60 seconds, unless pinne
 `P`. A process is also marked when its endpoint dropped events because the TUI fell
 behind (`lagged`), could not be reached, or speaks an unsupported protocol version.
 
+After dropped events the TUI connects to that endpoint anew, for a snapshot of the current
+state: a second later, and at growing intervals of up to a minute while events keep being
+dropped. The old connection stays in use until the snapshot is there, and the traffic view
+and the logs go on. The `lagged` mark stays, as messages and log records may be missing.
+
 ## Keys
 
 | Keys | Action |

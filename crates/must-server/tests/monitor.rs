@@ -253,6 +253,50 @@ async fn identification_deactivates_a_connected_client() {
     n.stop().await;
 }
 
+/// A client that activated all and then deactivated one module: monitors see the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deactivating_one_module_of_all() {
+    let _serial = serial();
+    let n = start(Arc::new(Sim::default()));
+    let mut m = monitor(Options::new("test")).await;
+    let modules: Vec<String> = m.snapshot().nodes[0].structure.as_ref().unwrap()["modules"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    let mut c = Client::connect(n.local_addr()).await;
+    let connected_at = wait_for(&mut m, |msg| match msg {
+        ServerMessage::Event(Event::ClientConnected { client, .. }) => Some(client.connected_at),
+        _ => None,
+    })
+    .await;
+    c.send("activate").await;
+    let activation = |msg: &ServerMessage| match msg {
+        ServerMessage::Event(Event::ClientActivated { module, .. }) => Some((true, module.clone())),
+        ServerMessage::Event(Event::ClientDeactivated { module, .. }) => {
+            Some((false, module.clone()))
+        }
+        _ => None,
+    };
+    assert_eq!(wait_for(&mut m, activation).await, (true, None));
+    c.send("deactivate t1").await;
+    assert_eq!(wait_for(&mut m, activation).await, (false, None));
+    let rest: Vec<String> = modules.into_iter().filter(|m| m != "t1").collect();
+    assert_ne!(rest, Vec::<String>::new());
+    for module in &rest {
+        let expected = (true, Some(module.clone()));
+        assert_eq!(wait_for(&mut m, activation).await, expected);
+    }
+
+    let later = monitor(Options::new("later")).await;
+    let client = &later.snapshot().nodes[0].clients[0];
+    assert!(!client.active_all);
+    assert_eq!(client.active_modules, rest);
+    assert_eq!(client.connected_at, connected_at);
+    n.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn traffic_only_when_subscribed_and_counters_always() {
     let _serial = serial();

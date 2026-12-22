@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
+use must_monitor::protocol::ClientInfo;
 use must_types::{ErrorClass, Qualifiers, SecopError, Value, data_report};
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -82,6 +83,16 @@ impl Activation {
         } else {
             self.modules.contains(module)
         }
+    }
+
+    /// The effective subscriptions as monitoring reports them: whether updates of all
+    /// modules are activated, else the activated ones, in the model's order.
+    fn effective(&self, model: &NodeModel) -> (bool, Vec<String>) {
+        if self.all && self.excluded.is_empty() {
+            return (true, Vec::new());
+        }
+        let modules = model.modules.keys().filter(|m| self.includes(m));
+        (false, modules.cloned().collect())
     }
 }
 
@@ -212,6 +223,8 @@ pub(crate) struct QueueStats {
 /// The hub's view of one connection.
 struct ConnSink {
     peer: SocketAddr,
+    /// When it connected, as UNIX time in seconds.
+    connected_at: f64,
     tx: mpsc::UnboundedSender<Outgoing>,
     stats: Arc<QueueStats>,
     activation: Activation,
@@ -220,6 +233,17 @@ struct ConnSink {
 }
 
 impl ConnSink {
+    fn info(&self, id: ConnectionId, model: &NodeModel) -> ClientInfo {
+        let (active_all, active_modules) = self.activation.effective(model);
+        ClientInfo {
+            id,
+            peer: self.peer.to_string(),
+            connected_at: self.connected_at,
+            active_all,
+            active_modules,
+        }
+    }
+
     fn push(&self, line: Arc<str>, is_update: bool) {
         self.send(Outgoing {
             line,
@@ -511,6 +535,7 @@ impl Hub {
             id,
             ConnSink {
                 peer,
+                connected_at: now(),
                 tx,
                 stats,
                 activation: Activation::default(),
@@ -525,6 +550,27 @@ impl Hub {
         let mut state = self.lock();
         let removed = state.conns.remove(&id);
         self.forget_logging(removed.as_ref());
+    }
+
+    /// The connected clients as monitoring lists them, in the order they connected, and the
+    /// id of the last one that ever connected.
+    pub(crate) fn clients(&self) -> (Vec<ClientInfo>, ConnectionId) {
+        let state = self.lock();
+        let mut clients: Vec<ClientInfo> = state
+            .conns
+            .iter()
+            .map(|(id, conn)| conn.info(*id, &self.model))
+            .collect();
+        let last = state.next_id;
+        drop(state);
+        clients.sort_unstable_by_key(|c| c.id);
+        (clients, last)
+    }
+
+    /// One client as in [`clients`](Self::clients), if it is still connected.
+    pub(crate) fn client(&self, id: ConnectionId) -> Option<ClientInfo> {
+        let state = self.lock();
+        state.conns.get(&id).map(|conn| conn.info(id, &self.model))
     }
 
     /// Updates the logging count for a connection that was removed.

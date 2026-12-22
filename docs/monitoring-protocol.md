@@ -100,6 +100,11 @@ Each node in the snapshot:
 | `clients` | `{id, peer, connected_at, active_all, active_modules}` per SECoP client |
 | `log_file` | the path of the log file the node writes now (see [log-files.md](log-files.md)); absent while file logging is off, not yet started or stopped after an error (1.1) |
 
+`connected_at` is the time the client connected, also if the monitor connected later.
+`active_all` is true while updates of all modules are activated; otherwise
+`active_modules` lists the activated ones, in the order of the structure report. The
+snapshot shows the clients as they are when it is made, whatever events were lost before.
+
 `logs` holds up to the 2000 most recent log records `{time, level, node, module, message}`.
 
 ### Events and other messages
@@ -110,8 +115,8 @@ After the snapshot the endpoint sends:
   `node_created`, `node_started` (address, structure, warnings), `node_stopped`,
   `node_failed` (messages), `node_removed`,
   `client_connected`, `client_disconnected` (reason), `client_activated`,
-  `client_deactivated` (module, or none for the whole node; the latter also when a client
-  with activated updates sends `*IDN?`, which resets its connection),
+  `client_deactivated` (module, or none for the whole node; see
+  [Clients and lost events](#clients-and-lost-events)),
   `message` (only for nodes with traffic subscribed: `client`, `direction`
   `received`/`sent`, `time`, `text` cut to 4 KiB with `truncated`),
   `update` (a parameter's `report`/`error`, see below),
@@ -126,6 +131,31 @@ After the snapshot the endpoint sends:
 
 Parameter updates are **coalesced** by default: at most one `update` per parameter per
 interval, with the latest value; the last value of a burst is never lost.
+
+### Clients and lost events
+
+The client events carry a monitor from the clients in the snapshot to the current ones.
+They tell the differences to what the endpoint reported before, not every request of a
+client:
+
+- `client_connected` comes first, with nothing activated, then what is activated.
+- `client_activated` without a module: updates of all modules are activated, which
+  replaces the single ones reported before.
+- `client_deactivated` without a module: nothing is activated any more. This is also sent
+  when the last single module was deactivated, and when a client sends `*IDN?`, which
+  resets its connection.
+- When a client with all modules activated deactivates one, `client_deactivated` without a
+  module is followed by a `client_activated` for each of the others.
+- Requests that change nothing, or that were undone before the endpoint looked, are not
+  reported.
+
+`lagged` has two causes. If the monitor read too slowly, any event may be missing. Connect
+anew for a fresh snapshot, and subscribe to traffic and updates again; `logs` then repeats
+records received before. Wait longer each time if this happens again and again:
+`must-tui` starts with 1 s and doubles that up to 60 s. If the endpoint itself fell behind
+a node, all monitors get `lagged`, followed by the client events that make up for the
+lost ones. There, `client_disconnected` has the reason `unknown`. Other lost events, such
+as messages, log records and updates, are not made up for.
 
 ### Requests
 

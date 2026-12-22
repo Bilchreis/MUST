@@ -290,7 +290,8 @@ pub enum Event {
         /// Why, e.g. "closed by client".
         reason: String,
     },
-    /// A client activated updates of a module, or of all with `module` absent.
+    /// A client activated updates of a module, or of all with `module` absent, which
+    /// replaces the modules activated before.
     ClientActivated {
         /// The node.
         node: NodeId,
@@ -299,7 +300,9 @@ pub enum Event {
         /// The module, if not all.
         module: Option<String>,
     },
-    /// A client deactivated updates of a module, or of all with `module` absent.
+    /// A client deactivated updates of a module, or of all with `module` absent. All but
+    /// some is sent as all, then a [`ClientActivated`](Self::ClientActivated) for each of
+    /// the others.
     ClientDeactivated {
         /// The node.
         node: NodeId,
