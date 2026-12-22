@@ -37,7 +37,7 @@ use tracing::debug;
 
 use crate::events::{ConnectionId, LogLevel, NodeEvent};
 use crate::handler::{AppLogLevel, Reading};
-use crate::model::{NodeModel, POLLINTERVAL, ParameterModel};
+use crate::model::{NodeModel, POLLINTERVAL};
 use crate::protocol::{self, now};
 
 pub(crate) use actor::ModuleShared;
@@ -643,23 +643,26 @@ impl Hub {
 
     /// Checks a requested value of a parameter against its dynamic limits: the constant or
     /// last known value of its `_min`, `_max` or `_limits` parameters. One without a value,
-    /// or whose last read failed, limits nothing: a host may never publish it.
+    /// or whose last read failed, limits nothing: a host may never publish it. A command,
+    /// whose argument has no dynamic limits, always passes.
     pub(crate) fn check_dynamic_limits(
         &self,
         module: &str,
-        param: &ParameterModel,
+        accessible: &str,
         value: &Value,
     ) -> Result<(), SecopError> {
-        if param.limit_params.is_empty() {
+        let model = &self.model.modules[module];
+        let Some(param) = model
+            .parameter(accessible)
+            .filter(|p| !p.limit_params.is_empty())
+        else {
             return Ok(());
-        }
+        };
         let limits = {
             // one guard for all of them, so that they belong together
             let cache = self.read_cache();
             param.dynamic_limits(|name| {
-                let constant = self.model.modules[module]
-                    .parameter(name)
-                    .and_then(|p| p.constant.clone());
+                let constant = model.parameter(name).and_then(|p| p.constant.clone());
                 constant.or_else(|| match cache_get(&cache, module, name) {
                     Some(CacheEntry::Value { value, .. }) => Some(value.clone()),
                     _ => None,

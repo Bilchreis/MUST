@@ -12,7 +12,7 @@ Preserve unseeded polling hosts, the public Rust DynLimits fields and the C ABI.
 
 ## Decisions
 
-Resolve constant postfix parameters from the model. Read all remaining bounds under one cache guard per validation and release before any await. Validate the typed value again at actor entry. Apply existing writable and checkable checks first.
+Resolve constant postfix parameters from the model. Read all remaining bounds under one cache guard per validation and release before any await. Validate the typed value again at actor entry. Apply existing writable and checkable checks first. In callback mode a call can still wait in the C layer for one that outlived its timeout, so the C layer checks once more, through `Ctx::check_limits`, when the application function is about to be called.
 
 Polling C modules run concurrently and skip startup reads. A host may never publish a bound. Keep the existing fallback for missing or failed readings. Hosts must enforce hardware interlocks and coordinate in-flight changes, including between dispatch and getStoredCommand. No serialization or automatic hardware read is introduced.
 

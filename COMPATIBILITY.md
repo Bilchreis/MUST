@@ -169,9 +169,10 @@ passes the bytes through unchanged; it does not interpret the elements.
   - **A limit without a value limits nothing**, nor does one whose last read failed. A
     host in polling mode is not asked for one at startup: give the limit an initial value
     or push it (`SECoP_S_updateParameter[2]`).
-  - **In polling mode, a change of a limit counts once it is answered.** Until then other
-    requests are checked against the old limit, and requests already stored are not
-    checked again.
+  - **In polling mode, a change of a limit counts once the node has processed its
+    answer**, shortly after `SECoP_S_putCommandAnswer[2]` returns, when the client gets
+    `changed`. Until then other requests are checked against the old limit, and requests
+    already stored are not checked again.
   - **No interlock.** Limits that protect hardware must be enforced by the application or
     the hardware itself.
 - **Polled requests** are handed out as they arrive, also while other requests of the

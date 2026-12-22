@@ -366,6 +366,7 @@ int ctest_server_callbacks(unsigned short port)
 
 static volatile int g_cb_released = 0;
 static volatile int g_cb_a = 0, g_cb_b = 0, g_cb_c = 0, g_cb_target = 0;
+static volatile double g_cb_limit = 200.0;
 
 static void get_cb(const char* name, enum SECoP_S_error* piError, CSECoPbaseType** ppData,
                    CSECoPbaseType** ppSigma, double* timestamp)
@@ -382,7 +383,7 @@ static void get_cb(const char* name, enum SECoP_S_error* piError, CSECoPbaseType
     } else {
         ++g_cb_c;
     }
-    SECoP_V_modifyDouble(*ppData, 0, 0, 2.5);
+    SECoP_V_modifyDouble(*ppData, 0, 0, strcmp(name, "cbc:mod1:target_max") == 0 ? g_cb_limit : 2.5);
     *piError = SECoP_S_SUCCESS;
 }
 
@@ -449,6 +450,53 @@ int ctest_cb_hang_build(unsigned short port, double pollinterval)
     OK(add_cb_param("c"));
     CHECK(complete("cbc") >= 0);
     return 0;
+}
+
+/* counted like a call of the setter */
+static void check_cb(const char* name, const CSECoPbaseType* pValue, enum SECoP_S_error* piError)
+{
+    (void)name;
+    (void)pValue;
+    ++g_cb_target;
+    *piError = SECoP_S_SUCCESS;
+}
+
+/* node timeout 2 s: mod1 with a, target, which is checkable, and target_max (200). The
+   getter of a returns at once until ctest_cb_hold */
+int ctest_cb_limit_build(unsigned short port)
+{
+    g_cb_released = 1;
+    g_cb_limit = 200.0;
+    g_cb_a = g_cb_b = g_cb_c = g_cb_target = 0;
+    OK(SECoP_S_initLibrary(NULL, 0, 1, "cbc"));
+    OK(SECoP_S_createNode2("cbc", "limits after a timeout", "127.0.0.1", port, "cbc"));
+    OK(SECoP_S_addPropertyDouble("timeout", 2.0, "cbc"));
+    OK(SECoP_S_addModule("mod1", "cbc"));
+    OK(SECoP_S_addPropertyString("description", "module", "cbc"));
+    OK(SECoP_S_addPropertyDouble("pollinterval", 0.0, "cbc"));
+    OK(add_cb_param("a"));
+    OK(SECoP_S_addWritableParameter("target", get_cb, set_cb, "cbc"));
+    OK(SECoP_S_addPropertyString("description", "target", "cbc"));
+    OK(SECoP_S_addPropertyJSON("datainfo", "{\"type\":\"double\"}", "cbc"));
+    OK(SECoP_S_setCheckFunction(check_cb, "cbc"));
+    OK(add_cb_param("target_max"));
+    CHECK(complete("cbc") >= 0);
+    return 0;
+}
+
+/* lowers target_max to 150, in the getter as well */
+int ctest_cb_lower_limit(void)
+{
+    g_cb_limit = 150.0;
+    OK(SECoP_S_updateParameter2("cbc:mod1:target_max", "150", -1, NULL, 0, NAN));
+    return 0;
+}
+
+/* from now on the getter of mod1:a waits to be released */
+void ctest_cb_hold(void)
+{
+    g_cb_a = 0;
+    g_cb_released = 0;
 }
 
 int ctest_cb_calls(const char* parameter)
@@ -898,13 +946,14 @@ int ctest_conc_none(void)
     return 0;
 }
 
-/* answers the request of that name fetched last */
+/* answers the request of that name fetched last; with an error if the value is NULL */
 int ctest_conc_answer(const char* name, const char* value)
 {
+    enum SECoP_S_error code = value != NULL ? SECoP_S_SUCCESS : SECoP_S_ERROR_COMM_FAILED;
     int i;
     for (i = g_fetched_count - 1; i >= 0; --i) {
         if (g_fetched[i].id != 0 && strcmp(g_fetched[i].name, name) == 0) {
-            OK(SECoP_S_putCommandAnswer2(g_fetched[i].id, SECoP_S_SUCCESS, value, -1, NULL, 0, 0.0));
+            OK(SECoP_S_putCommandAnswer2(g_fetched[i].id, code, value, -1, NULL, 0, 0.0));
             g_fetched[i].id = 0;
             return 0;
         }

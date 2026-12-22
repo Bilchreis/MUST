@@ -598,7 +598,7 @@ impl Connection {
             .ok_or_else(|| no_such_parameter(m, parameter))
             .and_then(|param| {
                 writable(param, parameter)?;
-                request_value(&hub, module, param, data)
+                request_value(&hub, module, parameter, param, data)
             });
         let value = match value {
             Ok(value) => value,
@@ -650,7 +650,7 @@ impl Connection {
             None => Err(no_such_parameter(m, accessible)),
             Some(AccessibleModel::Parameter(param)) => writable(param, accessible)
                 .and_then(|()| checkable(&param.props, accessible))
-                .and_then(|()| request_value(&hub, module, param, data))
+                .and_then(|()| request_value(&hub, module, accessible, param, data))
                 .and_then(|value| Ok((encode(param.datainfo.encode(&value))?, Some(value)))),
             Some(AccessibleModel::Command(cmd)) => checkable(&cmd.props, accessible)
                 .and_then(|()| argument(cmd, data))
@@ -755,18 +755,19 @@ fn checkable(props: &IndexMap<String, Json>, name: &str) -> Result<(), SecopErro
     ))
 }
 
-/// The value of a `change` (or `check`) of `param`: parsed and checked against its
+/// The value of a `change` (or `check`) of the parameter `name`: parsed and checked against its
 /// datainfo and current dynamic limits.
 fn request_value(
     hub: &Hub,
     module: &str,
+    name: &str,
     param: &ParameterModel,
     data: Option<&str>,
 ) -> Result<Value, SecopError> {
     let data = data.ok_or_else(|| SecopError::new(ErrorClass::ProtocolError, "missing value"))?;
     let json = parse_json(data)?;
     let value = param.datainfo.decode_request(&json, None)?;
-    hub.check_dynamic_limits(module, param, &value)?;
+    hub.check_dynamic_limits(module, name, &value)?;
     Ok(value)
 }
 

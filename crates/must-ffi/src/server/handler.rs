@@ -300,13 +300,40 @@ fn collect(
     answer
 }
 
+/// Checks a requested value against the dynamic limits once more when its call starts: it
+/// may have waited for a call that outlived its timeout.
+struct LimitCheck {
+    ctx: Ctx,
+    accessible: String,
+    /// The value, if it is a number; only those have dynamic limits.
+    value: Option<Value>,
+}
+
+impl LimitCheck {
+    fn new(ctx: &Ctx, accessible: &str, value: &Value) -> Self {
+        Self {
+            ctx: ctx.clone(),
+            accessible: accessible.to_owned(),
+            value: value.as_f64().map(|_| value.clone()),
+        }
+    }
+
+    fn run(&self) -> Result<(), SecopError> {
+        match &self.value {
+            Some(value) => self.ctx.check_limits(&self.accessible, value),
+            None => Ok(()),
+        }
+    }
+}
+
 impl ShallModule {
     /// Runs a call of the application on tokio's blocking pool, so a slow function does not
     /// stall the node, once the module's previous call has returned. The node's timeout can
     /// drop this while it waits for the gate: the call never starts and takes no thread.
+    /// `call` may still refuse to call the application, for what changed in the meantime.
     async fn blocking(
         &self,
-        call: impl FnOnce() -> Answer + Send + 'static,
+        call: impl FnOnce() -> Result<Answer, SecopError> + Send + 'static,
     ) -> Result<Answer, SecopError> {
         let gate = Arc::clone(&self.gate).lock_owned().await;
         tokio::task::spawn_blocking(move || {
@@ -314,7 +341,7 @@ impl ShallModule {
             call()
         })
         .await
-        .map_err(|e| internal(format!("the application's function failed: {e}")))
+        .map_err(|e| internal(format!("the application's function failed: {e}")))?
     }
 
     /// Queues a request for `SECoP_S_getStoredCommand` and waits for its answer.
@@ -374,7 +401,7 @@ impl ModuleHandler for ShallModule {
         let answer = if self.callbacks {
             let getter = getter.ok_or_else(|| missing("getter", parameter))?;
             let (name, value) = (full_name.clone(), proto.clone());
-            self.blocking(move || call_getset(getter, &name, value, true))
+            self.blocking(move || Ok(call_getset(getter, &name, value, true)))
                 .await?
         } else {
             self.request(action::READ, parameter, None).await?
@@ -382,7 +409,7 @@ impl ModuleHandler for ShallModule {
         answer.reading(info, &self.context, parameter)
     }
 
-    async fn change(&self, _ctx: &Ctx, parameter: &str, value: Value) -> HandlerResult {
+    async fn change(&self, ctx: &Ctx, parameter: &str, value: Value) -> HandlerResult {
         let Some(Accessible::Parameter {
             full_name,
             info,
@@ -395,12 +422,16 @@ impl ModuleHandler for ShallModule {
         };
         // the requested value, for an answer without value
         let requested = (!self.callbacks).then(|| value.clone());
+        let limits = LimitCheck::new(ctx, parameter, &value);
         let node = to_variant(proto, value, info, parameter)?;
         let answer = if self.callbacks {
             let setter = setter.ok_or_else(|| missing("setter", parameter))?;
             let name = full_name.clone();
-            self.blocking(move || call_getset(setter, &name, node, false))
-                .await?
+            self.blocking(move || {
+                limits.run()?;
+                Ok(call_getset(setter, &name, node, false))
+            })
+            .await?
         } else {
             let mut answer = self.request(action::CHANGE, parameter, Some(node)).await?;
             // an answer without value confirms the requested one
@@ -430,7 +461,7 @@ impl ModuleHandler for ShallModule {
             let name = full_name.clone();
             let result = result_type.clone().unwrap_or_else(null);
             let argument = argument.unwrap_or_else(null);
-            self.blocking(move || call_function(function, &name, argument, result))
+            self.blocking(move || Ok(call_function(function, &name, argument, result)))
                 .await?
         } else {
             self.request(action::DO, command, argument).await?
@@ -441,7 +472,10 @@ impl ModuleHandler for ShallModule {
         Ok(result.map(|value| answer.into_reading(value)))
     }
 
-    async fn check(&self, _ctx: &Ctx, accessible: &str, value: Option<Value>) -> CheckResult {
+    async fn check(&self, ctx: &Ctx, accessible: &str, value: Option<Value>) -> CheckResult {
+        let limits = value
+            .as_ref()
+            .map(|value| LimitCheck::new(ctx, accessible, value));
         let (full_name, node, function) = match self.accessibles.get(accessible) {
             Some(Accessible::Parameter {
                 full_name,
@@ -473,8 +507,13 @@ impl ModuleHandler for ShallModule {
         let answer = if self.callbacks {
             let function = function.ok_or_else(|| missing("check", accessible))?;
             let name = full_name.clone();
-            self.blocking(move || call_check(function, &name, node))
-                .await?
+            self.blocking(move || {
+                if let Some(limits) = limits {
+                    limits.run()?;
+                }
+                Ok(call_check(function, &name, node))
+            })
+            .await?
         } else {
             self.request(action::CHECK, accessible, node).await?
         };

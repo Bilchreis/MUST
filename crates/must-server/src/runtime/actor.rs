@@ -364,16 +364,6 @@ impl ModuleShared {
         rx.await.map_err(|_| gone())?
     }
 
-    /// Checks a value again just before the handler gets it: the dynamic limits may have
-    /// changed while the request waited. The argument of a command has none.
-    fn recheck_limits(&self, accessible: &str, value: &Value) -> Result<(), SecopError> {
-        let module = &self.hub.model.modules[&self.module];
-        match module.parameter(accessible) {
-            Some(param) => self.hub.check_dynamic_limits(&self.module, param, value),
-            None => Ok(()),
-        }
-    }
-
     async fn run_job(self: &Arc<Self>, job: Job) {
         let (hub, module, handler) = (&self.hub, self.module.as_str(), &self.handler);
         match job {
@@ -400,7 +390,8 @@ impl ModuleShared {
                 value,
                 reply,
             } => {
-                if let Err(error) = self.recheck_limits(&parameter, &value) {
+                // again: the dynamic limits may have changed while the request waited
+                if let Err(error) = hub.check_dynamic_limits(module, &parameter, &value) {
                     // the handler was not called, so nothing changed: no new epoch
                     let _ = reply.send(Err(error));
                     return;
@@ -434,7 +425,7 @@ impl ModuleShared {
                 reply,
             } => {
                 if let Some(value) = &value
-                    && let Err(error) = self.recheck_limits(&accessible, value)
+                    && let Err(error) = hub.check_dynamic_limits(module, &accessible, value)
                 {
                     let _ = reply.send(Err(error));
                     return;

@@ -212,7 +212,7 @@ impl ValueLimits {
     }
 
     /// Checks a decoded value: a `RangeError` if it is outside the limits. Values and
-    /// limits that are not numbers are not compared.
+    /// limits other than `double`, `scaled` and `int` are not compared.
     pub fn check(&self, value: &Value) -> Result<()> {
         let limit = |v: &Option<Value>| v.as_ref().and_then(Number::of);
         match Number::of(value) {
@@ -233,7 +233,8 @@ impl Number {
     fn of(value: &Value) -> Option<Self> {
         match value {
             Value::Double(d) => Some(Self::Float(*d)),
-            _ => value.as_i64().map(Self::Integer),
+            Value::Int(i) | Value::Scaled(i) => Some(Self::Integer(*i)),
+            _ => None,
         }
     }
 }

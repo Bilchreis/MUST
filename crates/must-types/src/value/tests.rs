@@ -259,6 +259,7 @@ fn integer_dynamic_limits_are_exact() {
         max: Some(Value::Int(1)),
     };
     assert_eq!(limits.check(&Value::Bool(true)), Ok(()));
+    assert_eq!(limits.check(&Value::Enum(5)), Ok(()));
     assert_eq!(ValueLimits::from_limits(Value::Int(1)), None);
     assert_eq!(
         ValueLimits::from_limits(Value::Tuple(vec![Value::Int(1)])),

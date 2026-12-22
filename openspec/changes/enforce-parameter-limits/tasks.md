@@ -8,5 +8,5 @@
 
 ## 2. Verification and documentation
 
-- [ ] 2.1 Exercise callback and polling hosts with polling disabled, delayed or errored bounds, recovery and overlapping changes. Run `cargo test -p must-server --test protocol --test check` and `cargo test -p must-ffi`. Check Linux x86_64 and Windows x86_64 and i686 in CI.
+- [x] 2.1 Exercise callback and polling hosts with polling disabled, delayed or errored bounds, recovery and overlapping changes. Run `cargo test -p must-server --test protocol --test check` and `cargo test -p must-ffi`. Check Linux x86_64 and Windows x86_64 and i686 in CI.
 - [x] 2.2 Explain host responsibility, current fallback and constant bounds in COMPATIBILITY.md.
