@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{Client, Sim, node};
-use must_server::RunningNode;
+use must_server::{NodeEvent, RunningNode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
@@ -245,4 +245,49 @@ async fn raw_tcp_still_works() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(c.line().await.starts_with("ISSE,SECoP,"));
+}
+
+#[tokio::test]
+async fn activation_larger_than_the_limit() {
+    let mut module = must_server::Module::new("big", "large values").interface_classes([]);
+    for name in ["a", "b", "c"] {
+        let info = must_types::DataInfo::string().build().unwrap();
+        let parameter = must_server::Parameter::new(name, info, "text")
+            .cached()
+            .initial_value(must_types::Value::String("x".repeat(100_000)));
+        module = module.parameter(parameter).unwrap();
+    }
+    let n = node(Arc::new(Sim::default()))
+        .module(module)
+        .unwrap()
+        .websockets(true)
+        .max_outgoing_bytes(50_000)
+        .build()
+        .unwrap()
+        .spawn(&Handle::current())
+        .unwrap();
+    let mut events = n.subscribe();
+    let mut c = WsClient::connect(&n).await;
+    c.send("activate big").await;
+    c.send("ping end").await;
+    let mut received = Vec::new();
+    while received
+        .last()
+        .is_none_or(|m: &String| !m.starts_with("pong"))
+    {
+        received.push(c.message().await);
+    }
+    assert_eq!(received.len(), 5);
+    for (line, name) in received.iter().zip(["a", "b", "c"]) {
+        assert!(line.starts_with(&format!("update big:{name} [\"xxx")) && line.len() > 100_000);
+    }
+    assert_eq!(received[3], "active big");
+    let mut announced = Vec::new();
+    while announced.len() < received.len() {
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await;
+        if let NodeEvent::MessageSent { line, .. } = event.unwrap().unwrap() {
+            announced.push(line.to_string());
+        }
+    }
+    assert_eq!(announced, received);
 }

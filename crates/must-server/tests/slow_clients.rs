@@ -34,6 +34,56 @@ fn strings() -> Module {
         .unwrap()
 }
 
+/// The parameters of [`big`].
+const BIG: usize = 40;
+const BIG_LEN: usize = 256 * 1024;
+
+/// A module `big` with cached strings `p0`, `p1`, ... of 10 MiB together, more than the
+/// sockets of a stuck client take.
+fn big() -> Module {
+    let mut module = Module::new("big", "a large snapshot").interface_classes([]);
+    for i in 0..BIG {
+        let s = DataInfo::string().build().unwrap();
+        let parameter = Parameter::new(&format!("p{i}"), s, "text")
+            .cached()
+            .initial_value(Value::String("x".repeat(BIG_LEN)));
+        module = module.parameter(parameter).unwrap();
+    }
+    module
+}
+
+/// Whether `line` is the initial update number `i` of [`big`].
+fn is_big(line: &str, i: usize) -> bool {
+    line.starts_with(&format!("update big:p{i} [\"xxx")) && line.len() > BIG_LEN
+}
+
+/// Waits for an event and returns what `f` makes of it.
+async fn event<T>(
+    events: &mut tokio::sync::broadcast::Receiver<NodeEvent>,
+    f: impl Fn(NodeEvent) -> Option<T>,
+) -> T {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(found) = f(events.recv().await.unwrap()) {
+                return found;
+            }
+        }
+    })
+    .await
+    .expect("no such event")
+}
+
+/// The lines announced as sent until now.
+fn sent(events: &mut tokio::sync::broadcast::Receiver<NodeEvent>) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let NodeEvent::MessageSent { line, .. } = event {
+            lines.push(line.to_string());
+        }
+    }
+    lines
+}
+
 fn start(builder: NodeBuilder) -> RunningNode {
     builder.build().unwrap().spawn(&Handle::current()).unwrap()
 }
@@ -327,4 +377,125 @@ async fn large_describe_is_not_a_slow_client() {
     let line = c.request("describe").await;
     assert!(line.len() > 2 * MIB && line.ends_with('}'));
     assert!(c.request("ping after").await.starts_with("pong after "));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_activation() {
+    // the snapshot and each of its reports exceed the limit
+    let builder = NodeBuilder::new("n", "a node").max_outgoing_bytes(64 * 1024);
+    let n = start(builder.module(big()).unwrap());
+    let mut events = n.subscribe();
+    let mut c = Client::connect(n.local_addr()).await;
+    c.send_raw(b"activate\nactivate big\nping end\n").await;
+    let mut received = Vec::new();
+    for reply in ["active", "active big"] {
+        for i in 0..BIG {
+            let line = c.line().await;
+            assert!(is_big(&line, i), "{i}: {}", &line[..line.len().min(80)]);
+            received.push(line);
+        }
+        received.push(c.line().await);
+        assert_eq!(received.last().unwrap(), reply);
+    }
+    received.push(c.line().await);
+    assert!(received.last().unwrap().starts_with("pong end "));
+
+    // each line is announced once
+    let mut announced = Vec::new();
+    while announced.len() < received.len() {
+        announced.extend(sent(&mut events));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(announced == received, "{} lines", announced.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publication_while_a_snapshot_is_stalled() {
+    let n = start(
+        node(Arc::new(Sim::default()))
+            .module(big())
+            .unwrap()
+            .max_outgoing_bytes(MIB),
+    );
+    let mut good = Client::connect(n.local_addr()).await;
+    good.send("activate t1").await;
+    while good.line().await != "active t1" {}
+
+    let mut events = n.subscribe();
+    let mut stuck = stuck_client(n.local_addr(), false).await;
+    stuck.write_all(b"activate big\nping late\n").await.unwrap();
+    event(&mut events, |e| {
+        matches!(e, NodeEvent::ClientActivated { .. }).then_some(())
+    })
+    .await;
+    // both the first and the last one were captured before
+    for parameter in ["p0", "p39"] {
+        n.update("big", parameter, Value::String("new".into()))
+            .unwrap();
+    }
+    for i in 0..20 {
+        let pushed = Instant::now();
+        n.update("t1", "value", Value::Double(f64::from(i)))
+            .unwrap();
+        let line = good.line().await;
+        assert!(line.starts_with(&format!("update t1:value [{i}.0,")));
+        assert!(pushed.elapsed() < Duration::from_millis(500), "{i} delayed");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    while let Ok(event) = events.try_recv() {
+        let late =
+            matches!(&event, NodeEvent::MessageReceived { line, .. } if &**line == "ping late");
+        assert!(!late, "request taken before the snapshot was sent");
+    }
+
+    // the snapshot of the moment of the activation, then what was published since
+    let mut lines = tokio::io::BufReader::new(stuck);
+    let mut next = async || {
+        let mut line = String::new();
+        let read = tokio::io::AsyncBufReadExt::read_line(&mut lines, &mut line);
+        let read = tokio::time::timeout(Duration::from_secs(10), read).await;
+        assert!(read.expect("no line").unwrap() > 0, "connection closed");
+        line
+    };
+    for i in 0..BIG {
+        assert!(is_big(&next().await, i), "{i}");
+    }
+    assert_eq!(next().await, "active big\n");
+    assert!(next().await.starts_with("update big:p0 [\"new\","));
+    assert!(next().await.starts_with("update big:p39 [\"new\","));
+    assert!(next().await.starts_with("pong late "));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_snapshot_ends_with_the_connection() {
+    let limit = MIB;
+    let build = || {
+        let builder = node(Arc::new(Sim::default())).max_outgoing_bytes(limit);
+        start(builder.module(big()).unwrap().module(strings()).unwrap())
+    };
+    let activated = |e| matches!(e, NodeEvent::ClientActivated { .. }).then_some(());
+
+    // updates have their own limit, also behind a snapshot
+    let n = build();
+    let mut events = n.subscribe();
+    let _stuck = stuck_client(n.local_addr(), true).await;
+    event(&mut events, activated).await;
+    let chunk = "y".repeat(limit / 4);
+    for _ in 0..3 {
+        n.update("s", "text", Value::String(chunk.clone())).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let announced = sent(&mut events).len();
+    n.update("s", "text", Value::String(chunk)).unwrap();
+    assert!(disconnected(&mut events, "too much unread data").await);
+    assert!(announced < BIG, "{announced} of {BIG} lines announced");
+
+    // a stopping node does not wait for the client
+    let n = build();
+    let mut events = n.subscribe();
+    let _stuck = stuck_client(n.local_addr(), true).await;
+    event(&mut events, activated).await;
+    tokio::time::timeout(Duration::from_secs(5), n.stop())
+        .await
+        .expect("the node did not stop");
 }

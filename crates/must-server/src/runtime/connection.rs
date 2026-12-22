@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use super::actor::{ActorHandle, Job, JobResult};
-use super::{CacheEntry, Hub, Outgoing, QueueStats, RemoteLevel, no_value_yet};
+use super::{CacheEntry, Hub, Outgoing, QueueStats, Queued, RemoteLevel, Snapshot, no_value_yet};
 use crate::events::{ConnectionId, NodeEvent};
 use crate::model::{AccessibleModel, CommandModel, ModuleModel, ParameterModel};
 use crate::protocol::{
@@ -55,7 +55,7 @@ pub(crate) async fn serve(
     websockets: bool,
 ) {
     let _ = stream.set_nodelay(true);
-    let (tx, rx) = mpsc::unbounded_channel::<Outgoing>();
+    let (tx, rx) = mpsc::unbounded_channel::<Queued>();
     let stats = Arc::new(QueueStats::default());
     // cancelled by node stop, by the hub on overflow, or when the client goes away
     let close = stop.child_token();
@@ -143,6 +143,83 @@ impl Sink {
     }
 }
 
+/// Sends what is queued for a connection.
+struct Writer {
+    hub: Arc<Hub>,
+    id: ConnectionId,
+    stats: Arc<QueueStats>,
+    close: CancellationToken,
+    sink: Sink,
+    /// A line and its LF, written at once; reused for every line.
+    buf: Vec<u8>,
+}
+
+impl Writer {
+    /// Sends everything from `rx` until the connection closes, and closes it if sending
+    /// fails.
+    async fn run(&mut self, rx: &mut mpsc::UnboundedReceiver<Queued>) {
+        loop {
+            let queued = tokio::select! {
+                () = self.close.cancelled() => return,
+                queued = rx.recv() => match queued {
+                    Some(queued) => queued,
+                    None => return,
+                },
+            };
+            let sent = match queued {
+                Queued::Line(line) => self.send(line).await,
+                Queued::Snapshot(snapshot) => self.send_snapshot(*snapshot).await,
+            };
+            if !sent {
+                self.close.cancel();
+                return;
+            }
+        }
+    }
+
+    /// Sends a snapshot, encoding a line only when the one before is sent.
+    async fn send_snapshot(&mut self, snapshot: Snapshot) -> bool {
+        let hub = Arc::clone(&self.hub);
+        for line in snapshot.into_lines(&hub.model) {
+            let out = Outgoing {
+                line: line.into(),
+                is_update: false,
+                is_log: false,
+            };
+            self.stats.total.fetch_add(out.size(), Ordering::AcqRel);
+            if !self.send(out).await {
+                return false;
+            }
+        }
+        self.stats.snapshot.store(false, Ordering::Release);
+        self.stats.drained.notify_waiters();
+        true
+    }
+
+    /// Sends a line that is counted as queued, and announces it; `false` if the connection
+    /// is closed or gone.
+    async fn send(&mut self, out: Outgoing) -> bool {
+        let written = tokio::select! {
+            () = self.close.cancelled() => return false,
+            written = self.sink.send(&mut self.buf, &out.line) => written,
+        };
+        self.stats.total.fetch_sub(out.size(), Ordering::AcqRel);
+        if out.is_update {
+            self.stats.updates.fetch_sub(out.size(), Ordering::AcqRel);
+        }
+        self.stats.drained.notify_waiters();
+        if !written {
+            return false;
+        }
+        let id = self.id;
+        debug!(id, "> {}", out.line);
+        if !out.is_log && self.hub.observed() {
+            self.hub.emit(NodeEvent::MessageSent { id, line: out.line });
+        }
+        true
+    }
+}
+
 struct Connection {
     hub: Arc<Hub>,
     actors: Arc<HashMap<String, ActorHandle>>,
@@ -225,7 +302,7 @@ impl Connection {
         source: Source<'_, R>,
         first: &[u8],
         sink: Sink,
-        rx: mpsc::UnboundedReceiver<Outgoing>,
+        rx: mpsc::UnboundedReceiver<Queued>,
         stop: &CancellationToken,
     ) -> String {
         let (failure_tx, failure) = oneshot::channel();
@@ -244,46 +321,24 @@ impl Connection {
     /// Writes the outgoing messages until the connection closes, then ends it.
     fn spawn_writer(
         &self,
-        mut sink: Sink,
-        mut rx: mpsc::UnboundedReceiver<Outgoing>,
+        sink: Sink,
+        mut rx: mpsc::UnboundedReceiver<Queued>,
         failure: oneshot::Receiver<CloseFrame>,
         stop: CancellationToken,
     ) -> JoinHandle<()> {
-        let (hub, stats, close) = (
-            Arc::clone(&self.hub),
-            Arc::clone(&self.stats),
-            self.close.clone(),
-        );
-        let id = self.id;
+        let mut writer = Writer {
+            hub: Arc::clone(&self.hub),
+            id: self.id,
+            stats: Arc::clone(&self.stats),
+            close: self.close.clone(),
+            sink,
+            buf: Vec::new(),
+        };
         tokio::spawn(async move {
-            // a line and its LF, written at once; reused for every line
-            let mut buf = Vec::new();
-            loop {
-                let out = tokio::select! {
-                    () = close.cancelled() => break,
-                    out = rx.recv() => match out {
-                        Some(out) => out,
-                        None => break,
-                    },
-                };
-                let written = tokio::select! {
-                    () = close.cancelled() => break,
-                    written = sink.send(&mut buf, &out.line) => written,
-                };
-                stats.total.fetch_sub(out.size(), Ordering::AcqRel);
-                if out.is_update {
-                    stats.updates.fetch_sub(out.size(), Ordering::AcqRel);
-                }
-                stats.drained.notify_waiters();
-                if !written {
-                    close.cancel();
-                    break;
-                }
-                debug!(id, "> {}", out.line);
-                if !out.is_log && hub.observed() {
-                    hub.emit(NodeEvent::MessageSent { id, line: out.line });
-                }
-            }
+            writer.run(&mut rx).await;
+            // nothing more is sent: release what is still queued
+            drop(rx);
+            let Writer { sink, stats, .. } = writer;
             let frame = match failure.await {
                 Ok(frame) => frame,
                 Err(_) if stop.is_cancelled() => {
@@ -351,12 +406,17 @@ impl Connection {
         }
     }
 
-    /// Waits until the outgoing queue is within its limit; `false` if the connection closed.
+    /// Waits until the outgoing queue is within its limit and holds no snapshot; `false` if
+    /// the connection closed.
     async fn drained(&self) -> bool {
         let limit = self.hub.model.options.max_outgoing_bytes;
-        while self.stats.total.load(Ordering::Acquire) > limit {
+        let full = || {
+            self.stats.snapshot.load(Ordering::Acquire)
+                || self.stats.total.load(Ordering::Acquire) > limit
+        };
+        while full() {
             let drained = self.stats.drained.notified();
-            if self.stats.total.load(Ordering::Acquire) <= limit {
+            if !full() {
                 break;
             }
             tokio::select! {
@@ -839,6 +899,13 @@ mod tests {
         }
     }
 
+    fn line(queued: Option<Queued>) -> Arc<str> {
+        match queued {
+            Some(Queued::Line(out)) => out.line,
+            _ => panic!("no line"),
+        }
+    }
+
     /// The outgoing queue is set directly: how much an unread socket absorbs depends on
     /// the operating system.
     #[tokio::test]
@@ -903,8 +970,8 @@ mod tests {
         client.write_all(b"read m:value\n").await.unwrap();
         pause().await;
         handler.gate.add_permits(1);
-        let first = outgoing.recv().await.unwrap();
-        assert!(first.line.starts_with("reply m:value "), "{}", first.line);
+        let first = line(outgoing.recv().await);
+        assert!(first.starts_with("reply m:value "), "{first}");
         pause().await;
         assert_eq!(
             handler.reads.load(Ordering::SeqCst),
@@ -916,12 +983,52 @@ mod tests {
         stats.total.store(0, Ordering::Release);
         stats.drained.notify_waiters();
         handler.gate.add_permits(1);
-        let second = outgoing.recv().await.unwrap();
-        assert!(second.line.starts_with("reply m:value "), "{}", second.line);
+        let second = line(outgoing.recv().await);
+        assert!(second.starts_with("reply m:value "), "{second}");
         assert_eq!(handler.reads.load(Ordering::SeqCst), 2);
 
         drop(client);
         assert_eq!(serving.await.unwrap(), "closed by client");
         close.cancel();
+    }
+
+    /// What a client did not take of its snapshot is released with the connection.
+    #[tokio::test]
+    async fn closed_connection_releases_its_snapshot() {
+        let text = |c: &str| Value::String(c.repeat(20 << 20));
+        let mut module = Module::new("m", "a module").interface_classes([]);
+        for name in ["first", "second"] {
+            let info = DataInfo::string().build().unwrap();
+            let parameter = Parameter::new(name, info, "text").cached();
+            module = module
+                .parameter(parameter.initial_value(text("x")))
+                .unwrap();
+        }
+        let node = NodeBuilder::new("n", "a node").module(module).unwrap();
+        let node = node.build().unwrap();
+        let hub = Arc::new(Hub::new(Arc::clone(&node.model), "{}".into()));
+        let mut events = hub.events.subscribe();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, peer) = listener.accept().await.unwrap();
+        let actors = Arc::new(HashMap::new());
+        let stop = CancellationToken::new();
+        let serving = tokio::spawn(serve(Arc::clone(&hub), actors, stream, peer, stop, false));
+
+        client.write_all(b"activate\n").await.unwrap();
+        while !matches!(
+            events.recv().await.unwrap(),
+            NodeEvent::ClientActivated { .. }
+        ) {}
+        let captured = Arc::downgrade(&hub.cached("m", "second").unwrap());
+        let reading = Value::String("new".into()).into();
+        hub.publish_value("m", "second", reading).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(captured.upgrade().is_some(), "still to be sent");
+        drop(client);
+        serving.await.unwrap();
+        assert!(captured.upgrade().is_none(), "released");
     }
 }
