@@ -4,16 +4,21 @@
 
 mod common;
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use common::{Client, Sim, error_class, kelvin, node, parse};
 use must_server::logfiles::LogFiles;
-use must_server::{AppLogLevel, Discovery, Module, NodeBuilder, Parameter, RunningNode};
-use must_types::Value;
+use must_server::{
+    AppLogLevel, Ctx, Discovery, HandlerResult, Module, ModuleHandler, NodeBuilder, NodeEvent,
+    Parameter, RunningNode,
+};
+use must_types::{ErrorClass, SecopError, Value};
 use serde_json::json;
 use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
 
 fn start() -> (RunningNode, Arc<Sim>) {
     let sim = Arc::new(Sim::default());
@@ -461,6 +466,207 @@ async fn dynamic_min_and_limits() {
             .await
             .starts_with("changed m:ramp [6.0,")
     );
+}
+
+/// Accepts every change; one of `target_max` waits at the gate first. Records what it was
+/// asked to change.
+struct GatedLimit {
+    gate: Semaphore,
+    changes: Mutex<Vec<(String, Value)>>,
+}
+
+impl GatedLimit {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            gate: Semaphore::new(0),
+            changes: Mutex::default(),
+        })
+    }
+
+    fn changes(&self) -> Vec<(String, Value)> {
+        self.changes.lock().unwrap().clone()
+    }
+
+    /// Waits until the handler was asked to change `target_max`.
+    async fn limit_change_started(&self) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !self.changes().iter().any(|(p, _)| p == "target_max") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the change of target_max");
+    }
+}
+
+#[async_trait]
+impl ModuleHandler for GatedLimit {
+    async fn change(&self, _ctx: &Ctx, parameter: &str, value: Value) -> HandlerResult {
+        self.changes
+            .lock()
+            .unwrap()
+            .push((parameter.to_owned(), value.clone()));
+        if parameter == "target_max" {
+            self.gate.acquire().await.unwrap().forget();
+        }
+        Ok(value.into())
+    }
+}
+
+/// A node with a module `m` with `target` and `target_max`, which has no value at first.
+fn limited_node(handler: &Arc<GatedLimit>, concurrent: bool) -> RunningNode {
+    let module = Module::new("m", "dynamic limit")
+        .interface_classes([])
+        .parameter(Parameter::new("target", kelvin(), "setpoint").writable())
+        .unwrap()
+        .parameter(Parameter::new("target_max", kelvin(), "limit").writable())
+        .unwrap()
+        .no_polling()
+        .handler_arc(Arc::clone(handler) as Arc<dyn ModuleHandler>);
+    single_module_node(if concurrent {
+        module.concurrent_requests()
+    } else {
+        module
+    })
+}
+
+fn single_module_node(module: Module) -> RunningNode {
+    NodeBuilder::new("must-limits", "test node")
+        .bind(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+        .initial_read(false)
+        .log_files(LogFiles::off())
+        .discovery(Discovery::off())
+        .module(module)
+        .unwrap()
+        .build()
+        .unwrap()
+        .spawn(&Handle::current())
+        .unwrap()
+}
+
+/// Constant limits hold without ever being read, and those of integers are exact.
+#[tokio::test]
+async fn constant_limits() {
+    const WIDE: i64 = 1 << 53;
+    let int = common::di(json!({"type": "int", "min": i64::MIN, "max": i64::MAX}));
+    let pair = common::di(json!({"type": "tuple", "members": [
+        {"type": "int", "min": i64::MIN, "max": i64::MAX},
+        {"type": "int", "min": i64::MIN, "max": i64::MAX}]}));
+    let sim = Arc::new(Sim::default());
+    let n = single_module_node(
+        Module::new("m", "constant limits")
+            .interface_classes([])
+            .parameter(Parameter::new("setpoint", kelvin(), "setpoint").writable())
+            .unwrap()
+            .parameter(Parameter::new("setpoint_max", kelvin(), "limit").constant(200.0))
+            .unwrap()
+            .parameter(Parameter::new("count", int, "wide integer").writable())
+            .unwrap()
+            .parameter(
+                Parameter::new("count_limits", pair, "limits").constant(json!([-WIDE, WIDE])),
+            )
+            .unwrap()
+            .no_polling()
+            .handler_arc(Arc::clone(&sim) as Arc<dyn ModuleHandler>),
+    );
+    let mut c = Client::connect(n.local_addr()).await;
+    let line = c.request("change m:setpoint 250").await;
+    assert_eq!(error_class(&line), "RangeError", "{line}");
+    assert!(line.contains("dynamic upper limit 200"), "{line}");
+    for outside in [-WIDE - 1, WIDE + 1] {
+        let line = c.request(&format!("change m:count {outside}")).await;
+        assert_eq!(error_class(&line), "RangeError", "{line}");
+    }
+    assert_eq!(sim.changes.load(Ordering::SeqCst), 0);
+    for inside in [
+        "setpoint 200",
+        "count 9007199254740992",
+        "count -9007199254740992",
+    ] {
+        let line = c.request(&format!("change m:{inside}")).await;
+        assert!(line.starts_with("changed m:"), "{line}");
+    }
+}
+
+/// A change that was within the limit when it arrived, but not any more when its turn
+/// comes.
+#[tokio::test]
+async fn limit_lowered_while_a_change_waits() {
+    let handler = GatedLimit::new();
+    let n = limited_node(&handler, false);
+    n.update("m", "target_max", Value::Double(200.0)).unwrap();
+    let mut a = Client::connect(n.local_addr()).await;
+    let mut b = Client::connect(n.local_addr()).await;
+    a.send("change m:target_max 150").await;
+    handler.limit_change_started().await;
+    let mut events = n.subscribe();
+    b.send("change m:target 180").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(
+            events.recv().await.unwrap(),
+            NodeEvent::MessageReceived { .. }
+        ) {}
+    })
+    .await
+    .expect("the request arrives");
+    // it is checked and queued right after that
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    handler.gate.add_permits(1);
+    assert!(a.line().await.starts_with("changed m:target_max [150.0,"));
+    let line = b.line().await;
+    assert!(line.starts_with("error_change m:target "), "{line}");
+    assert_eq!(error_class(&line), "RangeError");
+    assert!(line.contains("dynamic upper limit 150"), "{line}");
+    assert_eq!(
+        handler.changes(),
+        [("target_max".to_owned(), Value::Double(150.0))],
+        "the handler is not asked"
+    );
+    // the module goes on
+    assert!(
+        b.request("change m:target 120")
+            .await
+            .starts_with("changed m:target [120.0,")
+    );
+}
+
+/// On a module with concurrent requests (a host in polling mode), a limit without a value
+/// limits nothing, and a change of the limit counts once it is finished.
+#[tokio::test]
+async fn limits_of_a_module_with_concurrent_requests() {
+    let handler = GatedLimit::new();
+    let n = limited_node(&handler, true);
+    let mut a = Client::connect(n.local_addr()).await;
+    let mut b = Client::connect(n.local_addr()).await;
+    let failed = || SecopError::new(ErrorClass::HardwareError, "no limit");
+
+    // never published, failed, known, failed again, and recovered
+    let accepted = "changed m:target [250.0,";
+    let rejected = "error_change m:target [\"RangeError\"";
+    assert!(b.request("change m:target 250").await.starts_with(accepted));
+    n.update_error("m", "target_max", failed());
+    assert!(b.request("change m:target 250").await.starts_with(accepted));
+    // the static limits still apply
+    let line = b.request("change m:target 301").await;
+    assert!(line.starts_with(rejected), "{line}");
+    n.update("m", "target_max", Value::Double(200.0)).unwrap();
+    let line = b.request("change m:target 250").await;
+    assert!(line.starts_with(rejected), "{line}");
+    n.update_error("m", "target_max", failed());
+    assert!(b.request("change m:target 250").await.starts_with(accepted));
+    n.update("m", "target_max", Value::Double(200.0)).unwrap();
+    let line = b.request("change m:target 250").await;
+    assert!(line.starts_with(rejected), "{line}");
+
+    // a change of the limit that is not finished neither blocks nor counts
+    a.send("change m:target_max 150").await;
+    handler.limit_change_started().await;
+    let line = b.request("change m:target 180").await;
+    assert!(line.starts_with("changed m:target [180.0,"), "{line}");
+    handler.gate.add_permits(1);
+    assert!(a.line().await.starts_with("changed m:target_max [150.0,"));
+    let line = b.request("change m:target 180").await;
+    assert!(line.starts_with(rejected), "{line}");
 }
 
 #[tokio::test]

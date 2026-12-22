@@ -260,6 +260,28 @@ async fn value_beyond_dynamic_limit() {
     assert_eq!(checker.checks().len(), 0, "the handler is not asked");
 }
 
+/// The limit drops while the check waits for the running change of it.
+#[tokio::test]
+async fn limit_lowered_while_a_check_waits() {
+    let checker = Arc::new(Checker::default());
+    let n = start(&checker);
+    let mut a = Client::connect(n.local_addr()).await;
+    let mut b = Client::connect(n.local_addr()).await;
+    a.send("change t1:target_max 200").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while checker.changes.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the change starts");
+    let line = b.request("check t1:target 250").await;
+    assert!(line.starts_with("error_check t1:target "), "{line}");
+    assert_eq!(error_class(&line), "RangeError");
+    assert!(a.line().await.starts_with("changed t1:target_max [200.0,"));
+    assert_eq!(checker.checks().len(), 0, "the handler is not asked");
+}
+
 #[tokio::test]
 async fn readonly_parameter() {
     let checker = Arc::new(Checker::default());

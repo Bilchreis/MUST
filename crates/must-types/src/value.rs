@@ -8,6 +8,7 @@
 //! are decoded in [`Mode::Report`], which only checks the shape: a node may report a
 //! measured value outside the declared range.
 
+use std::cmp::Ordering;
 use std::fmt;
 
 use indexmap::IndexMap;
@@ -163,7 +164,8 @@ type Result<T> = std::result::Result<T, ValueError>;
 
 /// Dynamic limits of a numeric parameter, i.e. the current values of its `_min`/`_max`
 /// or `_limits` parameters, in the parameter's transport units (the transported integer
-/// for `scaled`).
+/// for `scaled`). An integer above 2⁵³ does not always fit into these floating point
+/// limits; [`ValueLimits`] has no such gap.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DynLimits {
     /// Lower limit, if any.
@@ -185,41 +187,136 @@ impl DynLimits {
     }
 }
 
-/// Checks `value` against static and dynamic limits; the static ones take precedence.
-fn check_range(
-    value: f64,
-    min: Option<f64>,
-    max: Option<f64>,
-    limits: Option<&DynLimits>,
-    shown: impl fmt::Display,
-) -> Result<()> {
+/// Dynamic limits as [`DynLimits`], but holding the values of the limit parameters
+/// themselves, so that the limits of an `int` or `scaled` are compared as integers,
+/// exact over the whole `i64` range.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ValueLimits {
+    /// Lower limit, if any.
+    pub min: Option<Value>,
+    /// Upper limit, if any.
+    pub max: Option<Value>,
+}
+
+impl ValueLimits {
+    /// Limits from the value of a `_limits` parameter (a tuple of lower and upper limit).
+    pub fn from_limits(limits: Value) -> Option<Self> {
+        let Value::Tuple(pair) = limits else {
+            return None;
+        };
+        let [min, max] = <[Value; 2]>::try_from(pair).ok()?;
+        Some(Self {
+            min: Some(min),
+            max: Some(max),
+        })
+    }
+
+    /// Checks a decoded value: a `RangeError` if it is outside the limits. Values and
+    /// limits that are not numbers are not compared.
+    pub fn check(&self, value: &Value) -> Result<()> {
+        let limit = |v: &Option<Value>| v.as_ref().and_then(Number::of);
+        match Number::of(value) {
+            Some(value) => check_bounds(value, limit(&self.min), limit(&self.max), "dynamic "),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A number to compare with another without rounding either.
+#[derive(Debug, Clone, Copy)]
+enum Number {
+    Integer(i64),
+    Float(f64),
+}
+
+impl Number {
+    fn of(value: &Value) -> Option<Self> {
+        match value {
+            Value::Double(d) => Some(Self::Float(*d)),
+            _ => value.as_i64().map(Self::Integer),
+        }
+    }
+}
+
+impl fmt::Display for Number {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Integer(i) => i.fmt(f),
+            Self::Float(d) => d.fmt(f),
+        }
+    }
+}
+
+impl PartialEq for Number {
+    fn eq(&self, other: &Self) -> bool {
+        self.partial_cmp(other) == Some(Ordering::Equal)
+    }
+}
+
+impl PartialOrd for Number {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        match (*self, *other) {
+            (Self::Integer(a), Self::Integer(b)) => Some(a.cmp(&b)),
+            (Self::Float(a), Self::Float(b)) => a.partial_cmp(&b),
+            (Self::Integer(a), Self::Float(b)) => compare(a, b),
+            (Self::Float(a), Self::Integer(b)) => compare(b, a).map(Ordering::reverse),
+        }
+    }
+}
+
+/// Compares an integer with a floating point number; `None` for NaN.
+fn compare(integer: i64, float: f64) -> Option<Ordering> {
+    /// 2⁶³, the first number above the `i64` range.
+    const END: f64 = 9_223_372_036_854_775_808.0;
+    if float.is_nan() {
+        None
+    } else if float >= END {
+        Some(Ordering::Less)
+    } else if float < -END {
+        Some(Ordering::Greater)
+    } else {
+        // within `i64`, so its integral part converts exactly
+        #[allow(clippy::cast_possible_truncation)]
+        let whole = float.trunc() as i64;
+        let fraction = float.fract();
+        Some(
+            integer
+                .cmp(&whole)
+                .then(0.0_f64.total_cmp(&(fraction + 0.0))),
+        )
+    }
+}
+
+/// Checks `value` against inclusive bounds, which the error calls `kind`.
+fn check_bounds(value: Number, min: Option<Number>, max: Option<Number>, kind: &str) -> Result<()> {
     if let Some(min) = min
         && value < min
     {
         return Err(ValueError::range(format!(
-            "{shown} is below the lower limit {min}"
+            "{value} is below the {kind}lower limit {min}"
         )));
     }
     if let Some(max) = max
         && value > max
     {
         return Err(ValueError::range(format!(
-            "{shown} is above the upper limit {max}"
+            "{value} is above the {kind}upper limit {max}"
         )));
     }
-    if let Some(DynLimits { min: Some(min), .. }) = limits
-        && value < *min
-    {
-        return Err(ValueError::range(format!(
-            "{shown} is below the dynamic lower limit {min}"
-        )));
-    }
-    if let Some(DynLimits { max: Some(max), .. }) = limits
-        && value > *max
-    {
-        return Err(ValueError::range(format!(
-            "{shown} is above the dynamic upper limit {max}"
-        )));
+    Ok(())
+}
+
+/// Checks `value` against static and dynamic limits; the static ones take precedence.
+fn check_range(
+    value: Number,
+    min: Option<Number>,
+    max: Option<Number>,
+    limits: Option<&DynLimits>,
+) -> Result<()> {
+    check_bounds(value, min, max, "")?;
+    if let Some(limits) = limits {
+        let (min, max) = (limits.min.map(Number::Float), limits.max.map(Number::Float));
+        check_bounds(value, min, max, "dynamic ")?;
     }
     Ok(())
 }

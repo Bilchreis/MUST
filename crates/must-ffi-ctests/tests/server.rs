@@ -483,6 +483,35 @@ fn answers_in_any_order() {
     done(c"conc");
 }
 
+/// A host that never published `target_max` still gets changes of `target`; the limit
+/// counts once the host has answered a request for it.
+#[test]
+fn dynamic_limit_known_only_later() {
+    let _serial = serial();
+    let port = conc_node(3);
+    let (mut c0, mut c1) = (Client::connect(port), Client::connect(port));
+    c0.send("change mod1:target 250");
+    fetch(Some(c"cn:mod1:target"), ACTION_CHANGE);
+    answer(c"cn:mod1:target", c"250");
+    assert!(c0.recv().starts_with("changed mod1:target "));
+
+    // while the host works on the limit, other changes are handed out too
+    c1.send("change mod1:target_max 200");
+    fetch(Some(c"cn:mod1:target_max"), ACTION_CHANGE);
+    c0.send("change mod1:target 240");
+    fetch(Some(c"cn:mod1:target"), ACTION_CHANGE);
+    answer(c"cn:mod1:target_max", c"200");
+    assert!(c1.recv().starts_with("changed mod1:target_max "));
+    answer(c"cn:mod1:target", c"240");
+    assert!(c0.recv().starts_with("changed mod1:target "));
+
+    let reply = c0.request("change mod1:target 250");
+    assert!(reply.starts_with("error_change mod1:target "), "{reply}");
+    assert_eq!(data(&reply)[0], "RangeError");
+    nothing_more();
+    done(c"conc");
+}
+
 #[test]
 fn reads_of_one_parameter_merged() {
     let _serial = serial();

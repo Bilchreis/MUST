@@ -835,7 +835,8 @@ static enum SECoP_S_error add_conc_param(const char* name, int writable)
 
 /* kind 0: mod1 with p0 to p3 and target, not polled;
    kind 1: mod1 with value, polled every 0.2 s;
-   kind 2: mod1 with value, p0 and target, polled every 0.2 s */
+   kind 2: mod1 with value, p0 and target, polled every 0.2 s;
+   kind 3: mod1 with target and target_max, not polled */
 int ctest_conc_build(unsigned short port, int kind)
 {
     g_fetched_count = 0;
@@ -843,19 +844,21 @@ int ctest_conc_build(unsigned short port, int kind)
     OK(SECoP_S_createNode2("cn", "concurrent requests", "127.0.0.1", port, "conc"));
     OK(SECoP_S_addModule("mod1", "conc"));
     OK(SECoP_S_addPropertyString("description", "polled module", "conc"));
-    OK(SECoP_S_addPropertyDouble("pollinterval", kind == 0 ? 0.0 : 0.2, "conc"));
+    OK(SECoP_S_addPropertyDouble("pollinterval", kind == 0 || kind == 3 ? 0.0 : 0.2, "conc"));
     if (kind == 0) {
         OK(add_conc_param("p0", 0));
         OK(add_conc_param("p1", 0));
         OK(add_conc_param("p2", 0));
         OK(add_conc_param("p3", 0));
     }
-    if (kind != 0)
+    if (kind == 1 || kind == 2)
         OK(add_conc_param("value", 0));
     if (kind == 2)
         OK(add_conc_param("p0", 0));
     if (kind != 1)
         OK(add_conc_param("target", 1));
+    if (kind == 3)
+        OK(add_conc_param("target_max", 1));
     CHECK(complete("conc") >= 0);
     return 0;
 }

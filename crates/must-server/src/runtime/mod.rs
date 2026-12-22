@@ -37,7 +37,7 @@ use tracing::debug;
 
 use crate::events::{ConnectionId, LogLevel, NodeEvent};
 use crate::handler::{AppLogLevel, Reading};
-use crate::model::{NodeModel, POLLINTERVAL};
+use crate::model::{NodeModel, POLLINTERVAL, ParameterModel};
 use crate::protocol::{self, now};
 
 pub(crate) use actor::ModuleShared;
@@ -641,12 +641,32 @@ impl Hub {
         self.read_cache().get(module)?.get(parameter).cloned()
     }
 
-    /// The cached value of a parameter, if it has one.
-    pub(crate) fn cached_value(&self, module: &str, parameter: &str) -> Option<Value> {
-        match cache_get(&self.read_cache(), module, parameter) {
-            Some(CacheEntry::Value { value, .. }) => Some(value.clone()),
-            _ => None,
+    /// Checks a requested value of a parameter against its dynamic limits: the constant or
+    /// last known value of its `_min`, `_max` or `_limits` parameters. One without a value,
+    /// or whose last read failed, limits nothing: a host may never publish it.
+    pub(crate) fn check_dynamic_limits(
+        &self,
+        module: &str,
+        param: &ParameterModel,
+        value: &Value,
+    ) -> Result<(), SecopError> {
+        if param.limit_params.is_empty() {
+            return Ok(());
         }
+        let limits = {
+            // one guard for all of them, so that they belong together
+            let cache = self.read_cache();
+            param.dynamic_limits(|name| {
+                let constant = self.model.modules[module]
+                    .parameter(name)
+                    .and_then(|p| p.constant.clone());
+                constant.or_else(|| match cache_get(&cache, module, name) {
+                    Some(CacheEntry::Value { value, .. }) => Some(value.clone()),
+                    _ => None,
+                })
+            })
+        };
+        Ok(limits.check(value)?)
     }
 
     /// Stores a new value and sends it to activated connections. Returns the data report,

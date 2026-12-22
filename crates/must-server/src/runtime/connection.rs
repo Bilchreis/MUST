@@ -765,8 +765,9 @@ fn request_value(
 ) -> Result<Value, SecopError> {
     let data = data.ok_or_else(|| SecopError::new(ErrorClass::ProtocolError, "missing value"))?;
     let json = parse_json(data)?;
-    let limits = param.dyn_limits(|name| hub.cached_value(module, name));
-    Ok(param.datainfo.decode_request(&json, limits.as_ref())?)
+    let value = param.datainfo.decode_request(&json, None)?;
+    hub.check_dynamic_limits(module, param, &value)?;
+    Ok(value)
 }
 
 /// The argument of a `do` (or `check`) of `cmd`, checked against its datainfo.

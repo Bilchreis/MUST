@@ -160,6 +160,20 @@ passes the bytes through unchanged; it does not interpret the elements.
   `TimeoutError`, in which case their callbacks are not called. A callback must not wait
   for a request to its own module, for example through a SECoP connection to its own
   node: that request cannot start until the callback has returned.
+- **Dynamic limits.** A `change` (or `check`) of a parameter is held against its
+  `<parameter>_min`, `_max` or `_limits`, when it arrives and again just before the
+  setter is called or the request is stored for `SECoP_S_getStoredCommand[2]`. A value
+  outside gives the client a `RangeError`, and the application is not asked. What counts
+  is the limit's constant, or else the last value read, answered or pushed; integers are
+  compared exactly. The application remains responsible for the rest:
+  - **A limit without a value limits nothing**, nor does one whose last read failed. A
+    host in polling mode is not asked for one at startup: give the limit an initial value
+    or push it (`SECoP_S_updateParameter[2]`).
+  - **In polling mode, a change of a limit counts once it is answered.** Until then other
+    requests are checked against the old limit, and requests already stored are not
+    checked again.
+  - **No interlock.** Limits that protect hardware must be enforced by the application or
+    the hardware itself.
 - **Polled requests** are handed out as they arrive, also while other requests of the
   same module are not answered yet, and may be answered in any order, as in SHALL. Reads
   of one parameter are merged into one request whose answer replies to every waiting
