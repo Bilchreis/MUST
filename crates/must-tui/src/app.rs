@@ -1023,12 +1023,17 @@ impl Process {
             }
             (Some(m), true) => {
                 if !c.active_modules.contains(&m) {
-                    c.active_modules.push(m);
-                    // in the node's order, as in a snapshot
-                    if let Some(modules) = structure.and_then(|s| s["modules"].as_object()) {
-                        c.active_modules
-                            .sort_by_cached_key(|m| modules.keys().position(|k| k == m));
+                    // in the node's order, as in a snapshot: after the active modules
+                    // before it
+                    let modules = structure.and_then(|s| s["modules"].as_object());
+                    let mut at = 0;
+                    for name in modules.into_iter().flat_map(|modules| modules.keys()) {
+                        if *name == m {
+                            break;
+                        }
+                        at += usize::from(c.active_modules.get(at) == Some(name));
                     }
+                    c.active_modules.insert(at, m);
                 }
             }
             (Some(m), false) => c.active_modules.retain(|x| *x != m),

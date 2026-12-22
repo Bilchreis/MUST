@@ -843,8 +843,6 @@ fn version_error_and_unreachable_processes() {
     assert!(screen(&app, 100, 10).contains("lagged: 17 events dropped"));
 }
 
-/// The snapshot of a new connection after lost events: stale clients go, the traffic view
-/// and the logs go on, and nothing is there twice.
 #[test]
 fn activated_modules_are_in_the_nodes_order() {
     let mut app = app(); // cryo selected
@@ -874,6 +872,8 @@ fn activated_modules_are_in_the_nodes_order() {
     assert_eq!(node.info.clients[0].active_modules, ["c", "a", "b"]);
 }
 
+/// The snapshot of a new connection after lost events: stale clients go, the traffic view
+/// and the logs go on, and nothing is there twice.
 #[test]
 fn refresh_after_lost_events() {
     let mut app = app(); // cryo selected
