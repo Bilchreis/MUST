@@ -521,6 +521,7 @@ impl Hub {
 
     // --- connections
 
+    /// Adds a connection and announces it as [`NodeEvent::ClientConnected`].
     pub(crate) fn register(
         &self,
         peer: SocketAddr,
@@ -528,6 +529,7 @@ impl Hub {
         stats: Arc<QueueStats>,
         close: CancellationToken,
     ) -> ConnectionId {
+        let connected_at = now();
         let mut hub_state = self.lock();
         hub_state.next_id += 1;
         let id = hub_state.next_id;
@@ -535,7 +537,7 @@ impl Hub {
             id,
             ConnSink {
                 peer,
-                connected_at: now(),
+                connected_at,
                 tx,
                 stats,
                 activation: Activation::default(),
@@ -543,6 +545,12 @@ impl Hub {
                 close,
             },
         );
+        drop(hub_state);
+        self.emit(NodeEvent::ClientConnected {
+            id,
+            peer,
+            connected_at,
+        });
         id
     }
 
@@ -918,6 +926,54 @@ mod tests {
         );
         assert_eq!(&*lines.try_recv().unwrap().line, "active");
         assert!(hub.cached("m", "p").is_none());
+    }
+
+    #[test]
+    fn clients_with_their_effective_subscriptions() {
+        let mut builder = NodeBuilder::new("x", "y");
+        for name in ["c", "a", "b"] {
+            let module = Module::new(name, "module").interface_classes([]);
+            builder = builder.module(module).unwrap();
+        }
+        let node = builder.build().unwrap();
+        let hub = Hub::new(Arc::clone(&node.model), "{}".into());
+        let connect = || {
+            let (tx, _) = mpsc::unbounded_channel();
+            let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+            hub.register(peer, tx, Arc::default(), CancellationToken::new())
+        };
+        let ids: Vec<_> = (0..20).map(|_| connect()).collect();
+        let id = ids[0];
+        let subscriptions = || {
+            let client = hub.client(id).unwrap();
+            (client.active_all, client.active_modules.join(" "))
+        };
+        assert_eq!(subscriptions(), (false, String::new()));
+        // one by one, listed in the model's order
+        for module in ["a", "b", "c"] {
+            hub.activate(id, Some(module));
+        }
+        assert_eq!(subscriptions(), (false, "c a b".into()));
+        hub.activate(id, None);
+        assert_eq!(subscriptions(), (true, String::new()));
+        hub.deactivate(id, Some("a"));
+        assert_eq!(subscriptions(), (false, "c b".into()));
+        hub.activate(id, Some("a"));
+        assert_eq!(subscriptions(), (true, String::new()));
+        for module in ["a", "b", "c"] {
+            hub.deactivate(id, Some(module));
+        }
+        assert_eq!(subscriptions(), (false, String::new()));
+
+        let (first, last) = (ids[0], ids[19]);
+        let before = hub.client(ids[1]).unwrap();
+        hub.unregister(first);
+        hub.unregister(last);
+        let (clients, highest) = hub.clients();
+        assert!(clients.iter().map(|c| c.id).eq(ids[1..19].iter().copied()));
+        assert_eq!(clients[0], before);
+        assert_eq!(highest, last, "also when it is gone");
+        assert!(hub.client(last).is_none());
     }
 
     #[test]

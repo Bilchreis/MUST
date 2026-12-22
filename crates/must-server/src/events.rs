@@ -27,6 +27,8 @@ pub enum NodeEvent {
         id: ConnectionId,
         /// The client's address.
         peer: SocketAddr,
+        /// When it connected, as UNIX time in seconds.
+        connected_at: f64,
     },
     /// A client connection ended.
     ClientDisconnected {

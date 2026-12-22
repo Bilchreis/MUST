@@ -54,7 +54,11 @@ fn handle(inner: &mut Inner, node: NodeId, event: NodeEvent) {
             entry.clients.clear();
             inner.event(Event::NodeStopped { node });
         }
-        NodeEvent::ClientConnected { id, peer } => {
+        NodeEvent::ClientConnected {
+            id,
+            peer,
+            connected_at,
+        } => {
             let Some(hub) = entry.serving() else { return };
             if id <= entry.compared_to || entry.clients.contains_key(&id) {
                 return;
@@ -63,7 +67,7 @@ fn handle(inner: &mut Inner, node: NodeId, event: NodeEvent) {
             let client = hub.client(id).unwrap_or_else(|| ClientInfo {
                 id,
                 peer: peer.to_string(),
-                connected_at: now(),
+                connected_at,
                 active_all: false,
                 active_modules: Vec::new(),
             });
@@ -323,9 +327,9 @@ mod tests {
 
     impl Followed {
         fn start() -> Self {
-            crate::monitor::set_enabled(false);
-            let mut builder =
-                NodeBuilder::new("x", "y").bind(SocketAddr::from(([127, 0, 0, 1], 0)));
+            let mut builder = NodeBuilder::new("x", "y")
+                .monitored(false)
+                .bind(SocketAddr::from(([127, 0, 0, 1], 0)));
             for name in ["a", "b", "c"] {
                 builder = builder
                     .module(Module::new(name, "module").interface_classes([]))
@@ -363,14 +367,8 @@ mod tests {
         fn connect(&self) -> ClientId {
             let (tx, _) = mpsc::unbounded_channel();
             let peer = SocketAddr::from(([127, 0, 0, 1], 1));
-            let id = self.hub().register(
-                peer,
-                tx,
-                Arc::default(),
-                tokio_util::sync::CancellationToken::new(),
-            );
-            self.hub().emit(NodeEvent::ClientConnected { id, peer });
-            id
+            self.hub()
+                .register(peer, tx, Arc::default(), CancellationToken::new())
         }
 
         fn disconnect(&self, id: ClientId) {
@@ -432,7 +430,7 @@ mod tests {
         let id = f.connect();
         f.catch_up();
         assert_eq!(told(&peer), ["+1"]);
-        let steps: [Step; 10] = [
+        let steps: [Step; 16] = [
             (true, Some("c"), &["1+c"]),
             (true, Some("a"), &["1+a"]),
             (true, None, &["1+*"]),
@@ -444,6 +442,14 @@ mod tests {
             (true, Some("c"), &["1+*"]),
             (false, None, &["1-*"]),
             (false, Some("b"), &[]),
+            // the last single module
+            (true, Some("b"), &["1+b"]),
+            (false, Some("b"), &["1-*"]),
+            // one by one after all
+            (true, None, &["1+*"]),
+            (false, Some("a"), &["1-*", "1+b", "1+c"]),
+            (false, Some("b"), &["1-b"]),
+            (false, Some("c"), &["1-*"]),
         ];
         for (on, module, expected) in steps {
             if on {
@@ -466,9 +472,15 @@ mod tests {
         let mut f = Followed::start();
         let peer = f.monitor();
         let id = f.connect();
+        let connected_at = f.hub().client(id).unwrap().connected_at;
         f.disconnect(id);
+        tokio::time::sleep(Duration::from_millis(20)).await;
         f.catch_up();
-        assert_eq!(told(&peer), ["+1", "-1 closed by client"]);
+        let Some(ServerMessage::Event(Event::ClientConnected { client, .. })) = peer.next() else {
+            panic!("not announced");
+        };
+        assert_eq!((client.id, client.connected_at), (id, connected_at));
+        assert_eq!(told(&peer), ["-1 closed by client"]);
         f.node.stop().await;
     }
 
@@ -527,10 +539,14 @@ mod tests {
             NODE,
             std::mem::replace(&mut f.events, f.node.subscribe()),
         ));
-        // handled after everything above
-        let last = f.connect();
+        // the log record comes after everything above
+        f.hub().emit(NodeEvent::Log {
+            level: crate::LogLevel::Info,
+            module: None,
+            message: "end".into(),
+        });
         tokio::time::timeout(Duration::from_secs(5), async {
-            while !f.known().iter().any(|c| c.id == last) {
+            while f.shared.lock().logs.is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
@@ -539,7 +555,7 @@ mod tests {
         follower.abort();
         assert_eq!(
             told(&peer),
-            ["lagged", "-1 unknown", "2+b", "2+c", "+3", "3+b", "+4"]
+            ["lagged", "-1 unknown", "2+b", "2+c", "+3", "3+b"]
         );
         assert_eq!(f.known(), f.hub().clients().0);
         f.node.stop().await;

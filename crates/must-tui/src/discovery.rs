@@ -14,7 +14,7 @@ use std::pin::pin;
 use std::time::Duration;
 
 use must_monitor::client::{self, ClientError, Connection, Options};
-use must_monitor::protocol::{NodeId, ServerMessage};
+use must_monitor::protocol::{Event, NodeId, ServerMessage};
 use must_monitor::registry::{EndpointStatus, Registration};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -157,7 +157,7 @@ struct Recovery {
     delay: Duration,
     /// When it is due, while one is.
     due: Option<Instant>,
-    /// The last loss or recovery.
+    /// The last loss, recovery or failed one.
     unstable: Instant,
 }
 
@@ -175,17 +175,21 @@ impl Recovery {
         }
     }
 
-    /// Events were lost, or a recovery failed: plans the next one, unless it is planned.
-    fn plan(&mut self) {
-        let now = Instant::now();
-        if now - self.unstable >= Self::STABLE {
-            self.delay = Self::FIRST_DELAY;
-        }
-        self.unstable = now;
+    /// Events were lost: plans a recovery, unless one is planned.
+    fn lost(&mut self) {
         if self.due.is_none() {
-            self.due = Some(now + self.delay);
-            self.delay = (self.delay * 2).min(Self::MAX_DELAY);
+            if self.unstable.elapsed() >= Self::STABLE {
+                self.delay = Self::FIRST_DELAY;
+            }
+            self.plan();
         }
+        self.unstable = Instant::now();
+    }
+
+    /// Plans the next recovery, also after a failed one.
+    fn plan(&mut self) {
+        self.due = Some(Instant::now() + self.delay);
+        self.delay = (self.delay * 2).min(Self::MAX_DELAY);
     }
 
     fn recovered(&mut self) {
@@ -242,6 +246,9 @@ where
     send(EndpointMsg::Connected { process, snapshot });
 
     let mut recovery = Recovery::new();
+    // log records from the old connection while the new one opens: they come again with its
+    // snapshot or after it
+    let mut held = Vec::new();
     // the new connection being opened
     let mut opening = pin!(None);
     // `Events::next` is cancellation safe, so the other branches may interrupt a read
@@ -249,9 +256,13 @@ where
         tokio::select! {
             message = events.next() => {
                 let Ok(Some(message)) = message else { break };
+                if matches!(message, ServerMessage::Event(Event::Log(_))) && opening.is_some() {
+                    held.push(message);
+                    continue;
+                }
                 // what is lost while the new connection opens is in its snapshot
                 if matches!(message, ServerMessage::Lagged { .. }) && opening.is_none() {
-                    recovery.plan();
+                    recovery.lost();
                 }
                 if !send(EndpointMsg::Message(message)) {
                     break;
@@ -267,19 +278,25 @@ where
             }
             Some(opened) = async { Some(opening.as_mut().as_pin_mut()?.await) } => {
                 opening.set(None);
-                match opened {
-                    Ok(connection) => {
-                        let (process, snapshot);
-                        (process, snapshot, events, writer) = connection.into_parts();
-                        recovery.recovered();
-                        // the app subscribes to traffic again
-                        send(EndpointMsg::Connected { process, snapshot });
-                    }
+                if let Ok(connection) = opened {
+                    let snapshot;
+                    (_, snapshot, events, writer) = connection.into_parts();
+                    recovery.recovered();
+                    held.clear();
+                    // the app subscribes to traffic again
+                    send(EndpointMsg::Refreshed(snapshot));
+                } else {
                     // the old connection goes on
-                    Err(_) => recovery.plan(),
+                    recovery.plan();
+                    for message in held.drain(..) {
+                        send(EndpointMsg::Message(message));
+                    }
                 }
             }
         }
+    }
+    for message in held {
+        send(EndpointMsg::Message(message));
     }
     send(EndpointMsg::Closed);
     Outcome::Closed
@@ -289,7 +306,7 @@ where
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use must_monitor::protocol::{ClientMessage, ProcessInfo, Snapshot, to_line};
+    use must_monitor::protocol::{ClientMessage, LogRecord, ProcessInfo, Snapshot, to_line};
     use must_monitor::transport::Stream;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
 
@@ -317,15 +334,22 @@ mod tests {
             };
             self.send(&ServerMessage::Welcome {
                 version: must_monitor::protocol::protocol_version(),
-                process,
+                process: process.clone(),
             })
             .await;
-            self.send(&ServerMessage::Snapshot(Snapshot::default()))
-                .await;
+            let snapshot = Snapshot {
+                process,
+                ..Snapshot::default()
+            };
+            self.send(&ServerMessage::Snapshot(snapshot)).await;
         }
 
         async fn lag(&mut self) {
             self.send(&ServerMessage::Lagged { dropped: 1 }).await;
+        }
+
+        async fn log(&mut self, text: &str) {
+            self.send(&log(text)).await;
         }
 
         async fn request(&mut self) -> Option<ClientMessage> {
@@ -333,6 +357,16 @@ mod tests {
             let n = self.stream.read_line(&mut line).await.unwrap();
             (n > 0).then(|| serde_json::from_str(&line).unwrap())
         }
+    }
+
+    fn log(text: &str) -> ServerMessage {
+        ServerMessage::Event(Event::Log(LogRecord {
+            time: 1.0,
+            level: "INFO".into(),
+            node: None,
+            module: None,
+            message: text.into(),
+        }))
     }
 
     struct Endpoint {
@@ -400,6 +434,17 @@ mod tests {
             }
         }
 
+        async fn refreshed(&mut self, name: &str) {
+            match self.told().await {
+                EndpointMsg::Refreshed(snapshot) => assert_eq!(snapshot.process.name, name),
+                other => panic!("{other:?} instead of refreshed"),
+            }
+        }
+
+        async fn logged(&mut self, text: &str) {
+            assert_eq!(self.told().await, EndpointMsg::Message(log(text)));
+        }
+
         async fn lagged(&mut self) {
             let told = self.told().await;
             let lagged = matches!(told, EndpointMsg::Message(ServerMessage::Lagged { .. }));
@@ -424,7 +469,7 @@ mod tests {
             let waited = (new.opened - lost).as_secs_f64();
             assert!((waited - f64::from(seconds)).abs() < 0.1, "{i}: {waited}");
             new.open(&i.to_string()).await;
-            endpoint.connected(&i.to_string()).await;
+            endpoint.refreshed(&i.to_string()).await;
             session = new;
         }
         tokio::time::sleep(Duration::from_secs(61)).await;
@@ -453,7 +498,7 @@ mod tests {
         assert_eq!(old.request().await, subscribed(true));
 
         new.open("new").await;
-        endpoint.connected("new").await;
+        endpoint.refreshed("new").await;
         // what the old one still sends is dropped with it
         old.lag().await;
         assert_eq!(old.request().await, None, "closed");
@@ -486,7 +531,66 @@ mod tests {
         let mut new = endpoint.session().await;
         assert_eq!((new.opened - silent.opened).as_secs(), 5 + 4);
         new.open("new").await;
-        endpoint.connected("new").await;
+        endpoint.refreshed("new").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_recoveries_keep_backing_off() {
+        let mut endpoint = Endpoint::start();
+        let mut old = endpoint.session().await;
+        old.open("old").await;
+        endpoint.connected("old").await;
+        *endpoint.down.lock().unwrap() = true;
+        old.lag().await;
+        endpoint.lagged().await;
+        let mut last = Instant::now();
+        for seconds in [1, 2, 4, 8, 16, 32, 60, 60, 60] {
+            let failed = endpoint.sessions.recv().await.unwrap();
+            assert_eq!((failed.opened - last).as_secs(), seconds);
+            last = failed.opened;
+            // losses in between change nothing
+            old.lag().await;
+            endpoint.lagged().await;
+        }
+    }
+
+    /// Records that come over both connections reach the app once, and none is lost.
+    #[tokio::test(start_paused = true)]
+    async fn log_records_during_a_recovery() {
+        let mut endpoint = Endpoint::start();
+        let mut old = endpoint.session().await;
+        old.open("old").await;
+        endpoint.connected("old").await;
+        old.lag().await;
+        endpoint.lagged().await;
+        old.log("before").await;
+        endpoint.logged("before").await;
+
+        // the first attempt gets no answer: the record is passed on then
+        let silent = endpoint.session().await;
+        old.log("first").await;
+        endpoint.logged("first").await;
+        assert_eq!(silent.opened.elapsed().as_secs(), 5);
+
+        let mut new = endpoint.session().await;
+        old.log("second").await;
+        old.lag().await;
+        endpoint.lagged().await;
+        new.open("new").await;
+        new.log("second").await;
+        endpoint.refreshed("new").await;
+        endpoint.logged("second").await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(endpoint.to_app.try_recv().is_err());
+
+        // the connection ends during an attempt
+        new.lag().await;
+        endpoint.lagged().await;
+        let _opening = endpoint.session().await;
+        new.log("last").await;
+        drop(new);
+        endpoint.logged("last").await;
+        assert_eq!(endpoint.told().await, EndpointMsg::Closed);
     }
 
     #[tokio::test(start_paused = true)]

@@ -886,7 +886,10 @@ fn refresh_after_lost_events() {
         ],
     };
     for _ in 0..2 {
-        let msg = connected(LABVIEW, snapshot.process.clone(), snapshot.clone());
+        let msg = Msg::Endpoint {
+            key: LABVIEW,
+            msg: EndpointMsg::Refreshed(snapshot.clone()),
+        };
         assert_eq!(app.update(msg), std::slice::from_ref(&subscribed));
         let node = app.selected_node().unwrap();
         assert_eq!(node.info.clients.len(), 1);
@@ -912,6 +915,25 @@ fn refresh_after_lost_events() {
     }
     press(&mut app, KeyCode::Char('1'));
     assert!(screen(&app, 100, 10).contains("lagged: 17 events dropped"));
+
+    // after a real break the ids may be those of other nodes
+    press(&mut app, KeyCode::Char('3'));
+    app.update(message(1, Direction::Received, NOW, "read t1:value"));
+    assert_eq!(app.visible_traffic().len(), 1);
+    for msg in [
+        EndpointMsg::Closed,
+        EndpointMsg::Connecting {
+            name: "LabVIEW.exe".into(),
+        },
+        EndpointMsg::Connected {
+            process: snapshot.process.clone(),
+            snapshot,
+        },
+    ] {
+        app.update(Msg::Endpoint { key: LABVIEW, msg });
+    }
+    assert_eq!(app.visible_traffic().len(), 0);
+    assert_eq!(app.selected_node().unwrap().rx_per_second, 0.0);
 }
 
 #[test]

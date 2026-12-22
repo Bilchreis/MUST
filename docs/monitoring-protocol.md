@@ -101,9 +101,10 @@ Each node in the snapshot:
 | `log_file` | the path of the log file the node writes now (see [log-files.md](log-files.md)); absent while file logging is off, not yet started or stopped after an error (1.1) |
 
 `connected_at` is the time the client connected, also if the monitor connected later.
-`active_all` is true while updates of all modules are activated; otherwise
-`active_modules` lists the activated ones, in the order of the structure report. The
-snapshot shows the clients as they are when it is made, whatever events were lost before.
+`active_all` is true if the client activated the whole node and has not deactivated a
+module since. Otherwise `active_modules` lists every module whose updates it gets, in the
+order of the structure report, whether it activated them one by one or the whole node
+without some. The snapshot shows the clients as they are when it is made, whatever events were lost before.
 
 `logs` holds up to the 2000 most recent log records `{time, level, node, module, message}`.
 
@@ -126,8 +127,9 @@ After the snapshot the endpoint sends:
   logging stopped after an error; 1.1).
 - `{"type":"counters","node":1,"rx":120,"tx":340,"rx_per_second":2.0,"tx_per_second":5.0}`
   for every running node once per second.
-- `{"type":"lagged","dropped":17}` when the monitor did not read fast enough and that many
-  events were dropped (each monitor has a queue of 4096 messages).
+- `{"type":"lagged","dropped":17}` when that many events were dropped, because the monitor
+  did not read fast enough (each monitor has a queue of 4096 messages) or the endpoint fell
+  behind a node; see [Clients and lost events](#clients-and-lost-events).
 
 Parameter updates are **coalesced** by default: at most one `update` per parameter per
 interval, with the latest value; the last value of a burst is never lost.
@@ -154,8 +156,11 @@ anew for a fresh snapshot, and subscribe to traffic and updates again; `logs` th
 records received before. Wait longer each time if this happens again and again:
 `must-tui` starts with 1 s and doubles that up to 60 s. If the endpoint itself fell behind
 a node, all monitors get `lagged`, followed by the client events that make up for the
-lost ones. There, `client_disconnected` has the reason `unknown`. Other lost events, such
-as messages, log records and updates, are not made up for.
+lost ones. Other lost events, such as messages, log records and updates, are not made up
+for.
+
+`client_disconnected` has the reason `unknown` if its own event was lost, or if another
+monitor connected just then and the endpoint noticed before the event came.
 
 ### Requests
 

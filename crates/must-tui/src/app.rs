@@ -66,14 +66,16 @@ pub enum EndpointMsg {
         /// Executable name from the registration.
         name: String,
     },
-    /// Connected, or connected anew after events were lost; the snapshot replaces what was
-    /// known, and messages of an earlier connection no longer come.
+    /// Connected; the snapshot follows the welcome.
     Connected {
         /// The process.
         process: ProcessInfo,
         /// Everything known at connection time.
         snapshot: Snapshot,
     },
+    /// Connected anew after events were lost, without a break: the snapshot replaces what was
+    /// known, and messages of the earlier connection no longer come.
+    Refreshed(Snapshot),
     /// A message after the snapshot.
     Message(ServerMessage),
     /// Connecting failed; retried at the next rescan.
@@ -733,7 +735,12 @@ impl App {
                 }
                 process.gone_since = None;
             }
-            EndpointMsg::Connected { process, snapshot } => self.connected(key, process, snapshot),
+            EndpointMsg::Connected { process, snapshot } => {
+                self.connected(key, process, snapshot, false);
+            }
+            EndpointMsg::Refreshed(snapshot) => {
+                self.connected(key, snapshot.process.clone(), snapshot, true);
+            }
             EndpointMsg::Message(message) => {
                 if let Some(process) = self.processes.get_mut(&key) {
                     match message {
@@ -769,8 +776,15 @@ impl App {
         }
     }
 
-    /// A connection's snapshot replaces what was known of the process.
-    fn connected(&mut self, key: ProcessKey, process: ProcessInfo, snapshot: Snapshot) {
+    /// A connection's snapshot replaces what was known of the process. With `refreshed`, its
+    /// nodes are the same as before.
+    fn connected(
+        &mut self,
+        key: ProcessKey,
+        process: ProcessInfo,
+        snapshot: Snapshot,
+        refreshed: bool,
+    ) {
         let entry = self.processes.entry(key).or_insert_with(|| Process {
             pid: key.0,
             name: String::new(),
@@ -783,8 +797,6 @@ impl App {
         });
         entry.name = process.name;
         entry.library_version = process.library_version;
-        // connected anew without a break: the nodes go on
-        let refreshed = entry.link == Link::Connected && entry.gone_since.is_none();
         entry.link = Link::Connected;
         entry.gone_since = None;
         let mut old = std::mem::take(&mut entry.nodes);
@@ -796,7 +808,7 @@ impl App {
                 // a reconnect keeps the check; a changed report is checked again
                 if let Some(old) = old.shift_remove(&node.info.id) {
                     node.check = old.check;
-                    if refreshed && old.info.equipment_id == node.info.equipment_id {
+                    if refreshed {
                         node.traffic = old.traffic;
                         node.traffic_total = old.traffic_total;
                         node.rx_per_second = old.rx_per_second;
