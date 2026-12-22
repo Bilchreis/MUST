@@ -1,0 +1,162 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+"""Tests of compare.py; run with `python3 -m unittest` in this folder."""
+
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import compare
+
+PAIRS = 5
+FANOUT = "fanout, 1 subscriber"
+
+
+def sample(name, side, pair, latency=1.0, throughput=1000.0, **changes):
+    return {
+        "name": name,
+        "side": side,
+        "pair": pair,
+        "warmup": pair == 0,
+        "harness": {"bench_host": "h", "loadgen": "l"},
+        "workload": {"name": name},
+        "valid": True,
+        "measured": {
+            "delivered": 100,
+            "payload_bytes": 5000,
+            "timeouts": 0,
+            "latency_ms": {"p50": latency, "p95": latency * 2, "p99": latency * 3},
+            "throughput_per_s": throughput,
+        },
+        "peak_rss_kib": 10000,
+    } | changes
+
+
+def samples(baseline, candidate, metric="latency"):
+    """All workloads, with these values of a metric in the pairs."""
+    result = []
+    for name in compare.WORKLOADS:
+        for side, values in (("baseline", baseline), ("candidate", candidate)):
+            # the warm-up is far off and must not count
+            for pair, value in enumerate([1e9, *values]):
+                result.append(sample(name, side, pair, **{metric: value}))
+    return result
+
+
+def report(comparison):
+    revision = {"ref": "x", "sha": "abc"}
+    environment = {"cpus": 4, "cpu": "cpu", "memory": "1 kB"}
+    return compare.markdown({
+        "revisions": {"baseline": revision, "candidate": revision},
+        "environment": environment,
+        "comparison": comparison,
+    })
+
+
+class Compare(unittest.TestCase):
+    def flags(self, baseline, candidate, metric="latency"):
+        result = compare.compare(samples(baseline, candidate, metric), PAIRS, {})[FANOUT]
+        self.assertTrue(result["paired"])
+        return {name for name, m in result["metrics"].items() if m["flagged"]}
+
+    def unpaired(self, samples, unavailable=None):
+        result = compare.compare(samples, PAIRS, unavailable or {})[FANOUT]
+        self.assertFalse(result["paired"])
+        text = report({FANOUT: result})
+        self.assertIn("**Unpaired, no comparison**: " + result["reason"], text)
+        self.assertNotIn("⚠", text.split("##", 1)[1])
+        return result["reason"]
+
+    def test_equal(self):
+        self.assertEqual(self.flags([1.0] * 5, [1.0] * 5), set())
+
+    def test_noise(self):
+        # 20 % more, but the baseline varies as much
+        self.assertEqual(self.flags([0.8, 0.9, 1.0, 1.1, 1.2], [1.0, 1.1, 1.2, 1.3, 1.4]), set())
+        # steady, but only 5 % more
+        self.assertEqual(self.flags([1.0] * 5, [1.05] * 5), set())
+
+    def test_regression(self):
+        latencies = {"latency p50", "latency p95", "latency p99"}
+        self.assertEqual(self.flags([1.0, 1.01, 0.99, 1.0, 1.0], [1.2] * 5), latencies)
+        self.assertEqual(self.flags([1000.0] * 5, [800.0] * 5, "throughput"), {"throughput"})
+        self.assertEqual(self.flags([10000] * 5, [20000] * 5, "peak_rss_kib"), {"peak memory"})
+        result = compare.compare(samples([1.0] * 5, [1.2] * 5), PAIRS, {})
+        self.assertIn("| latency p50 | 1 ± 0 ms | 1.2 ± 0 ms | +20.0% | ⚠ |", report(result))
+
+    def test_improvement_is_not_flagged(self):
+        self.assertEqual(self.flags([1.0] * 5, [0.5] * 5), set())
+        self.assertEqual(self.flags([1000.0] * 5, [2000.0] * 5, "throughput"), set())
+
+    def test_first_timeouts(self):
+        timeouts = compare.compare_metric([0] * 5, [2] * 5, more_is_better=False)
+        self.assertTrue(timeouts["flagged"])
+        self.assertIsNone(timeouts["change"])
+
+    def test_unmeasured_is_no_improvement(self):
+        result = compare.compare(samples([1.0] * 5, [None] * 5, "peak_rss_kib"), PAIRS, {})
+        self.assertIsNone(result[FANOUT]["metrics"]["peak memory"])
+        self.assertIn("| peak memory | not measured | not measured | | |", report(result))
+
+    def test_missing_baseline(self):
+        only = [s for s in samples([1.0] * 5, [1.0] * 5) if s["side"] == "candidate"]
+        why = {"baseline": "commit 'v9' not found"}
+        self.assertEqual(self.unpaired(only, why), "no baseline: commit 'v9' not found")
+        self.assertTrue(compare.candidate_usable(only, why))
+
+    def test_missing_candidate(self):
+        self.assertFalse(compare.candidate_usable([], {"candidate": "does not build"}))
+
+    def test_incompatible_samples(self):
+        for change, reason in (
+            ({"valid": False, "problem": "value 6 instead of 5"}, "candidate run 3: value 6"),
+            ({"harness": {"bench_host": "other"}}, "the harness differs"),
+            ({"workload": {"name": "other"}}, "the workload differs"),
+            ({"measured": {"delivered": 99, "payload_bytes": 5000}}, "the number of values"),
+            ({"measured": {"delivered": 100, "payload_bytes": 6000}}, "payloads of 5000 to 6000"),
+        ):
+            changed = samples([1.0] * 5, [1.0] * 5)
+            i = next(
+                i for i, s in enumerate(changed)
+                if (s["name"], s["side"], s["pair"]) == (FANOUT, "candidate", 3)
+            )
+            changed[i] = changed[i] | change
+            with self.subTest(reason):
+                self.assertIn(reason, self.unpaired(changed))
+                self.assertEqual(compare.candidate_usable(changed, {}), "valid" not in change)
+
+    def test_too_few_samples(self):
+        self.assertEqual(self.unpaired(samples([1.0] * 5, [1.0] * 4)), "4 of 5 candidate samples")
+
+
+class Revisions(unittest.TestCase):
+    def test_resolve(self):
+        self.assertRegex(compare.resolve("HEAD"), "^[0-9a-f]{40}$")
+        for ref in ("", "no-such-ref", "--all", "HEAD; true"):
+            self.assertIsNone(compare.resolve(ref), ref)
+
+
+class Host(unittest.TestCase):
+    """What happens with a bench_host that does not serve."""
+
+    def measure(self, script):
+        with tempfile.TemporaryDirectory() as scratch:
+            host = Path(scratch) / "host"
+            host.write_text(f"#!/bin/sh\n{script}\n")
+            host.chmod(0o755)
+            library = Path(scratch) / compare.LIBRARY
+            return compare.measure(host, Path("true"), library, ["fanout", "ADDR"],
+                                   Path(scratch) / "log")
+
+    def test_abi_mismatch(self):
+        missing = "symbol lookup error: bench_host: undefined symbol: SECoP_S_new"
+        result = self.measure(f"echo '{missing}' >&2; exit 127")
+        self.assertFalse(result["valid"])
+        self.assertEqual(result["problem"], "ABI mismatch: the library has no SECoP_S_new")
+
+    def test_early_exit(self):
+        self.assertEqual(self.measure("exit 3")["problem"], "bench_host ended with exit code 3")
+
+
+if __name__ == "__main__":
+    unittest.main()

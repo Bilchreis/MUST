@@ -1,10 +1,11 @@
 # Benchmarks
 
-Latency and throughput measurements of MUST nodes, mainly through SHALL's C ABI used the way a C or LabVIEW program uses it. They are not part of CI.
+Latency and throughput measurements of MUST nodes, mainly through SHALL's C ABI used the way a C or LabVIEW program uses it. CI does not judge a change by them; a weekly workflow compares the scalability with the latest release ([below](#scalability-against-a-release)).
 
-- `bench_host.c`: a program that builds one node `bench` (module `m`, readable doubles `p0`…`p9` and `value`, `status`, writable `w`, and for the matrix modes a 512×512 `<f4` matrix `image`) through `SECoP_S_*`, in callback mode, in polling mode with a LabVIEW-style loop, or pushing values in a tight loop. See the comment at its top.
+- `bench_host.c`: a program that builds one node `bench` (module `m`, readable doubles `p0`…`p9` and `value`, `status`, writable `w`, and for the matrix modes a 512×512 `<f4` matrix `image`) through `SECoP_S_*`, in callback mode, in polling mode with a LabVIEW-style loop, pushing values in a tight loop, or streaming values on request. See the comment at its top.
 - `loadgen/`: a SECoP load client (its own Cargo project, not a workspace member).
-- `run.sh`: builds both against the current checkout and runs a suite.
+- `run.sh`: builds both against the current checkout and runs a suite. With `BENCH_LIB=<path of a libSHALLserver64.so>`, the same `bench_host` runs with that library instead.
+- `compare.py`: compares how two versions of the library scale, with the same programs for both.
 
 Linux only (`bench_host.c` uses POSIX timing, `run.sh` links `libSHALLserver64.so`). Needs a C compiler and a Rust toolchain.
 
@@ -76,3 +77,33 @@ The fixes also help a node with both off, so on stays at about 60% of off under 
 | `SECoP_S_updateParameterMatrix` | 2.34 ms | 1 encode |
 
 The second row is the route a handle took before matrices bypassed JSON inside MUST: the handle was exported to JSON, which encodes the bytes, and decoded again against the datainfo. Taking the differences, encoding and serializing the JSON costs about 2.3 ms and parsing and decoding it about 3.1 ms, so a path that encoded twice could not stay below about 4 ms. A handle now costs one copy of its bytes more than `SECoP_S_updateParameterMatrix`, which copies the host's buffer once.
+
+## Scalability against a release
+
+```bash
+bench/compare.py --baseline v0.3.1                      # with the last commit here
+bench/compare.py --baseline main --candidate my-branch  # any two commits
+(cd bench && python3 -m unittest)                       # tests of the comparison
+cargo test --manifest-path bench/loadgen/Cargo.toml     # tests of the load client
+```
+
+`compare.py` builds the library of both commits, but `bench_host` and `loadgen` only once, from the checkout it is in. So a difference comes from the library, not from the programs that measure it. Only commits are measured, not uncommitted changes to the library. For each run it starts new processes on a free port, checks in `/proc/<pid>/maps` that `bench_host` loaded the intended library, and takes the peak memory (`VmHWM`) at the end.
+
+Each workload runs once with each library to warm up, then in ten pairs (`--pairs`; fewer than five say little), with the order alternating. Log files and monitoring are off, nothing is polled.
+
+| Workload | What happens |
+|---|---|
+| fanout, 1 and 16 subscribers | The clients activate everything. The host pushes 3000 values at 1000/s: the latency is the time from the push call to the receipt by each client. Then it pushes 50,000 values at once: the throughput is all receipts divided by the time from the request to the last one. Every client must get every value in order. |
+| 8 stalled snapshot readers | For 5 s, one client sends a `ping` every ms or once the last is answered; the latency is the time to `pong`, and one over 1 s counts as timeout. Meanwhile 8 clients with small receive buffers activate one after the other and do not read their snapshot, which contains a 512×512 `<f4` matrix (1.4 MB as base64). At the end they read it, and all must be complete. |
+
+The report goes to `bench/target/report/` (`--out`): `report.md`, `report.json` with every sample, the commands, the checksums of the libraries and programs, the toolchain and the machine, and the logs. It shows medians ± median absolute deviation. ⚠ marks a change for the worse of more than 10 % and more than three deviations of the baseline. That is a reason to look, not a verdict: even with ten samples the deviation is a rough guess, and tail latencies jump when something else uses the machine. Repeat the comparison, also with the same commit on both sides, before believing a flag.
+
+A workload is *unpaired*, without a comparison, if the baseline does not exist, does not build or lacks a function that `bench_host` uses, if a run failed or lost a value, or if the samples are not alike (other workload, programs, number of values, or payloads more than 1 % apart). The exit code is 1 only if the candidate could not be measured.
+
+The workflow *Performance* does this every Monday for the default branch against the latest published release, for pull requests that change `bench/`, and by hand for any two commits:
+
+```bash
+gh workflow run Performance -f baseline=v0.3.1 -f candidate=my-branch
+```
+
+The report is in the run's summary, and with all samples and logs in its artifact `performance-report`, kept for 30 days (or less, if the repository's limit is lower). Copy what matters into the pull request or issue before that.

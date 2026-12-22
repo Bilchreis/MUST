@@ -2,9 +2,9 @@
 
 ## 1. Implementation
 
-- [ ] 1.1 Separate library selection from harness compilation in bench/run.sh. Verify both processes load their named library with identical harness hashes.
-- [ ] 1.2 Add bounded fan-out and stalled-reader cases in bench/loadgen and bench_host.c. Validate message counts and timed cleanup on failure.
-- [ ] 1.3 Implement paired reports and fixture tests for noise, regression, missing baseline and incompatible samples. Add weekly and manual workflows with artifact upload on failure.
+- [x] 1.1 Separate library selection from harness compilation in bench/run.sh. Verify both processes load their named library with identical harness hashes.
+- [x] 1.2 Add bounded fan-out and stalled-reader cases in bench/loadgen and bench_host.c. Validate message counts and timed cleanup on failure.
+- [x] 1.3 Implement paired reports and fixture tests for noise, regression, missing baseline and incompatible samples. Add weekly and manual workflows with artifact upload on failure.
 
 ## 2. Verification and documentation
 
