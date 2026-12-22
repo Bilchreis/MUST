@@ -1,0 +1,2 @@
+# also on Windows, where CI runs them with bash
+*.sh text eol=lf

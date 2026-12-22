@@ -1,0 +1,20 @@
+# The Python packages of the interop checks in CI, pinned with everything they need: those
+# of secop-checker (pyyaml, requests, rich) and of the pinned Frappy checkout
+# (requirements.txt). docs/releasing.md tells how to refresh them.
+certifi==2026.11.20
+charset-normalizer==3.5.3
+idna==3.22
+lockfile==0.12.2
+markdown-it-py==4.4.0
+mdurl==0.1.2
+mlzlog==0.5.0
+psutil==7.2.2
+pygments==2.21.1
+pyserial==3.5
+python-daemon==3.1.2
+pyyaml==6.0.5
+requests==2.34.2
+rich==15.0.0
+setuptools==84.2.1
+urllib3==2.8.1
+websockets==17.4

@@ -31,15 +31,19 @@ gh run list --workflow Release --limit 1 --json databaseId,status,headBranch
 ```
 
 Wait for that run in the background until it completes, rather than polling in the
-foreground. It takes a few minutes: builds and checks for Linux x86_64 and Windows
-x86_64 and i686, then the draft release.
+foreground. It runs all of CI's checks on the tagged commit, builds the archives for Linux
+x86_64 and Windows x86_64 and i686 without a cache, and creates the draft release only if
+every check succeeded. The summary of the job "release gate" lists the results.
 
 - Success: `gh release view v<version> --json isDraft,assets` should show a draft with
   three archives, `must-shall-<version>-<target>.zip`/`.tar.gz`.
-- Failure: show the failing job's log (`gh run view <id> --log-failed | tail -50`) and
-  stop. A fix goes into a new pull request; re-running the workflow for the same tag
-  then replaces the draft's archives (`gh run rerun <id>`), as long as the release is
-  not published.
+- Failure: there is no draft. Show the failing job's log
+  (`gh run view <id> --log-failed | tail -50`) and stop. If the cause is outside the code
+  (a download, a runner), `gh run rerun <id> --failed` runs the failed jobs again. A fix
+  in the code goes into a new pull request and needs a new version, as the tag stays on
+  its commit. Do not move the tag.
+- To try the workflow without a tag: `gh workflow run Release --ref <branch>`, a rehearsal
+  that never creates a draft.
 
 ## 3. Hand back
 

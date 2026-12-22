@@ -78,7 +78,7 @@ fn parse_options(args: &[String]) -> Result<Options> {
 fn host_target() -> Result<String> {
     let out = run_output(
         Command::new(cargo())
-            .args(["rustc", "-q", "--", "-vV"])
+            .args(["rustc", "--locked", "-q", "--", "-vV"])
             .current_dir(root()),
     )
     .or_else(|_| run_output(Command::new("rustc").arg("-vV")))?;
@@ -127,6 +127,7 @@ fn dist(o: &Options) -> Result<()> {
     build
         .args([
             "build",
+            "--locked",
             "-p",
             "must-ffi",
             "-p",
@@ -314,6 +315,7 @@ fn check(o: &Options) -> Result<()> {
         let mut test = Command::new(cargo());
         test.args([
             "test",
+            "--locked",
             "-p",
             "must-ffi-variant",
             "--test",
@@ -370,6 +372,7 @@ fn cross_process(o: &Options, out: &Path) -> Result<()> {
     run(Command::new(cargo())
         .args([
             "build",
+            "--locked",
             "-p",
             "must-ffi-variant",
             "--example",
@@ -396,6 +399,7 @@ fn cross_process(o: &Options, out: &Path) -> Result<()> {
     let mut test = Command::new(cargo());
     test.args([
         "test",
+        "--locked",
         "-p",
         "must-ffi-variant",
         "--test",
