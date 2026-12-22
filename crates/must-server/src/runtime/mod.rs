@@ -539,7 +539,8 @@ impl Hub {
     }
 
     /// Activates updates for one or all modules, queueing the initial updates from the
-    /// cache and then the `active` reply.
+    /// cache and then the `active` reply. A parameter without a cached state gets an
+    /// `error_update`: clients rely on a report of every parameter before `active`.
     pub(crate) fn activate(&self, id: ConnectionId, module: Option<&str>) {
         let mut state = self.lock();
         let Some(conn) = state.conns.get_mut(&id) else {
@@ -566,9 +567,19 @@ impl Hub {
                 if param.constant.is_some() {
                     continue;
                 }
-                if let Some(entry) = cache_get(&cache, mname, pname) {
-                    conn.push(update_line(mname, pname, entry).into(), false);
-                }
+                let line = match cache_get(&cache, mname, pname) {
+                    Some(entry) => update_line(mname, pname, entry),
+                    // for this client only: nothing was read, so nothing is cached
+                    None => update_line(
+                        mname,
+                        pname,
+                        &CacheEntry::Error {
+                            error: no_value_yet(),
+                            t: now(),
+                        },
+                    ),
+                };
+                conn.push(line.into(), false);
             }
         }
         conn.push(protocol::activation(true, module).into(), false);
@@ -762,6 +773,11 @@ impl Hub {
 /// The cached state of `module:parameter`.
 fn cache_get<'c>(cache: &'c Cache, module: &str, parameter: &str) -> Option<&'c CacheEntry> {
     cache.get(module)?.get(parameter).map(|e| &**e)
+}
+
+/// The error of a parameter whose value has neither been read nor pushed yet.
+pub(crate) fn no_value_yet() -> SecopError {
+    SecopError::new(ErrorClass::ReadFailed, "no value available yet")
 }
 
 /// The text of a data report; faster than through `Display`, and a JSON value cannot fail.

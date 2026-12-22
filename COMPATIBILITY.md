@@ -257,6 +257,12 @@ passes the bytes through unchanged; it does not interpret the elements.
     "nothing polled".
 
   Every polled value is sent to activated clients, also when it did not change.
+- **Activation before the first value.** A client that activates before a parameter was
+  read or pushed for the first time gets `error_update` with `ReadFailed` ("no value
+  available yet") for it before `active`, and the value as an `update` as soon as there
+  is one. SECoP requires a report of every parameter before `active`; constants are left
+  out. Hosts in polling mode and hosts that only push need no change. Values pushed
+  before `SECoP_S_nodeComplete` become initial values, for which there is no error.
 - **Error strings** (`SECoP_S_getErrorString`) have SHALL's texts, but may differ in
   detail; do not compare them.
 
