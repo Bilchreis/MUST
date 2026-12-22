@@ -209,7 +209,7 @@ jobs:
       # all packages pinned; then make sure that they are all that is needed
       - name: install the Python packages
         run: |
-          python -m pip install -r crates/must-server/tests/interop/requirements.txt
+          python -m pip install --no-deps -r crates/must-server/tests/interop/requirements.txt
           python -m pip install --no-index pyyaml requests rich -r frappy/requirements.txt
           python -m pip check
       - name: test starting a node

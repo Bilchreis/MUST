@@ -43,7 +43,9 @@ remote, so the release is always made from upstream's latest `main`.
    - only if every check succeeded, creates a draft release `MUST <version>` with notes
      generated from the merged pull requests and attaches the three archives. A failed,
      cancelled or skipped check, or a tag moved in the meantime, means no draft; the job
-     "release gate" lists the results in the run's summary.
+     "release gate" lists the results in the run's summary. If the job "draft release"
+     itself fails, e.g. while uploading, it can leave a draft without all archives: run it
+     again, and do not publish the draft before it succeeded.
 4. Open the draft on the repository's Releases page, check the notes and the files,
    and publish it.
 

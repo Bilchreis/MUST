@@ -8,5 +8,5 @@
 
 ## 2. Verification and documentation
 
-- [ ] 2.1 Run `actionlint` and workflow_dispatch rehearsals with passing and failing gates and no publishing permission. Verify all three targets and absence of duplicate tag CI.
+- [x] 2.1 Run `actionlint` and workflow_dispatch rehearsals with passing and failing gates and no publishing permission. Verify all three targets and absence of duplicate tag CI.
 - [x] 2.2 Update docs/releasing.md and .claude/skills/release-tag/SKILL.md with the gate, rehearsal and dependency refresh procedure.

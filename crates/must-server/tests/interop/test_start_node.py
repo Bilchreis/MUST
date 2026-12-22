@@ -29,6 +29,20 @@ while True:
             stream.flush()
 """
 
+# a node that answers with the text in its second argument, a byte every 50 ms
+SLOW_NODE = """
+import socket, sys, time
+server = socket.create_server(("127.0.0.1", int(sys.argv[1])))
+while True:
+    connection, _ = server.accept()
+    try:
+        for byte in ("ISSE,SECoP,V2019-09-16,v1.0\\n" + sys.argv[2]).encode():
+            connection.sendall(bytes([byte]))
+            time.sleep(float(sys.argv[3]))
+    except OSError:
+        pass
+"""
+
 
 def free_port():
     with socket.create_server(("127.0.0.1", 0)) as server:
@@ -76,6 +90,19 @@ class StartNode(unittest.TestCase):
         process, printed, _ = self.start(NODE, "0", equipment_id="other", timeout=1.0)
         self.assertIsNone(process)
         self.assertIn("the node there is 'test', not 'other'", printed)
+
+    def test_slow_answer_ends_at_the_deadline(self):
+        process, printed, seconds = self.start(SLOW_NODE, "", "0.05", timeout=1.0)
+        self.assertIsNone(process)
+        self.assertIn("not ready within 1 s; last attempt: TimeoutError", printed)
+        self.assertLess(seconds, 1.4)
+
+    def test_description_without_equipment_id(self):
+        for description in ("[]", "null", "{}"):
+            answer = f"describing . {description}\n"
+            process, printed, _ = self.start(SLOW_NODE, answer, "0", timeout=1.0)
+            self.assertIsNone(process)
+            self.assertIn("no equipment_id in the description", printed)
 
     def test_port_held_by_an_equal_node(self):
         port = free_port()

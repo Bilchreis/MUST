@@ -75,11 +75,21 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           ls -l archives
-          for file in x86_64-unknown-linux-gnu.tar.gz x86_64-pc-windows-msvc.zip i686-pc-windows-msvc.zip; do
-            test -s "archives/must-shall-$VERSION-$file"
-          done
+          archives=(
+            "archives/must-shall-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+            "archives/must-shall-$VERSION-x86_64-pc-windows-msvc.zip"
+            "archives/must-shall-$VERSION-i686-pc-windows-msvc.zip"
+          )
+          # exactly these, and complete: a damaged download is only a warning
+          gzip --test "${archives[0]}"
+          unzip -tq "${archives[1]}"
+          unzip -tq "${archives[2]}"
+          if [ "$(find archives -type f | wc -l)" != "${#archives[@]}" ]; then
+            echo "::error::unexpected files among the archives"
+            exit 1
+          fi
           # the checks were for this commit; the tag must not have moved since
-          tagged=$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)
+          tagged=$(gh api "repos/$GH_REPO/commits/tags/$GITHUB_REF_NAME" --jq .sha)
           if [ "$tagged" != "$GITHUB_SHA" ]; then
             echo "::error::tag $GITHUB_REF_NAME now points to $tagged, but $GITHUB_SHA was checked"
             exit 1
@@ -90,8 +100,8 @@ jobs:
               echo "::error::release $GITHUB_REF_NAME is already published; not replacing its files"
               exit 1
             fi
-            gh release upload "$GITHUB_REF_NAME" archives/* --clobber
+            gh release upload "$GITHUB_REF_NAME" "${archives[@]}" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" archives/* --draft --verify-tag \
+            gh release create "$GITHUB_REF_NAME" "${archives[@]}" --draft --verify-tag \
               --title "MUST $VERSION" --generate-notes
           fi

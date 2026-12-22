@@ -27,17 +27,22 @@ starts the workflow.
 ## 2. Wait for the workflow
 
 ```bash
-gh run list --workflow Release --limit 1 --json databaseId,status,headBranch
+commit=$(gh api repos/Bilchreis/MUST/commits/tags/v<version> --jq .sha)
+gh run list --workflow Release --event push --commit "$commit" --json databaseId,status,headBranch
 ```
 
-Wait for that run in the background until it completes, rather than polling in the
+Take the run whose `headBranch` is `v<version>`; others may be rehearsals. It may take a
+few seconds to appear. Wait for that run in the background until it completes, rather than polling in the
 foreground. It runs all of CI's checks on the tagged commit, builds the archives for Linux
 x86_64 and Windows x86_64 and i686 without a cache, and creates the draft release only if
 every check succeeded. The summary of the job "release gate" lists the results.
 
 - Success: `gh release view v<version> --json isDraft,assets` should show a draft with
   three archives, `must-shall-<version>-<target>.zip`/`.tar.gz`.
-- Failure: there is no draft. Show the failing job's log
+- Failure: normally there is no draft. But if the job "draft release" itself failed, it may
+  have left one without all archives, and one from an earlier run stays: look with
+  `gh release view v<version> --json isDraft,assets`, and tell the user that such a draft
+  must not be published. Show the failing job's log
   (`gh run view <id> --log-failed | tail -50`) and stop. If the cause is outside the code
   (a download, a runner), `gh run rerun <id> --failed` runs the failed jobs again. A fix
   in the code goes into a new pull request and needs a new version, as the tag stays on

@@ -24,18 +24,38 @@ IDENTIFICATION = ",SECoP,"
 
 def identify(address, timeout):
     """The equipment_id of the node at `address`, or raises OSError or ValueError."""
+    deadline = time.monotonic() + timeout
     with socket.create_connection(address, timeout=timeout) as connection:
-        with connection.makefile("rw", encoding="utf-8", newline="\n") as stream:
-            stream.write("*IDN?\ndescribe\n")
-            stream.flush()
-            identification = stream.readline()
-            if IDENTIFICATION not in identification:
-                raise ValueError(f"unexpected identification {identification!r}")
-            describing = stream.readline()
+        connection.sendall(b"*IDN?\ndescribe\n")
+        lines = read_lines(connection, deadline)
+        identification = next(lines)
+        if IDENTIFICATION not in identification:
+            raise ValueError(f"unexpected identification {identification!r}")
+        describing = next(lines)
     action, _, data = describing.split(" ", 2)
     if action != "describing":
         raise ValueError(f"unexpected answer to describe: {describing[:200]!r}")
-    return json.loads(data)["equipment_id"]
+    description = json.loads(data)
+    if not isinstance(description, dict) or "equipment_id" not in description:
+        raise ValueError(f"no equipment_id in the description: {data[:200]!r}")
+    return description["equipment_id"]
+
+
+def read_lines(connection, deadline):
+    """The lines received, all before `deadline`: a socket's timeout is for each read."""
+    received = b""
+    while True:
+        while b"\n" not in received:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("no complete answer in time")
+            connection.settimeout(left)
+            data = connection.recv(65536)
+            if not data:
+                raise ConnectionError("the node closed the connection")
+            received += data
+        line, received = received.split(b"\n", 1)
+        yield line.decode()
 
 
 def wait_until_ready(process, address, equipment_id, timeout=TIMEOUT):
@@ -49,7 +69,7 @@ def wait_until_ready(process, address, equipment_id, timeout=TIMEOUT):
                 problem = None
             else:
                 problem = f"the node there is {found!r}, not {equipment_id!r}"
-        except (OSError, ValueError, KeyError) as error:
+        except (OSError, ValueError) as error:
             problem = f"{type(error).__name__}: {error}"
         if process.poll() is not None:
             return f"the node ended with exit code {process.returncode}"
@@ -76,7 +96,12 @@ def start(address, equipment_id, log, command, timeout=TIMEOUT):
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
-    problem = wait_until_ready(process, (host, int(port)), equipment_id, timeout)
+    try:
+        problem = wait_until_ready(process, (host, int(port)), equipment_id, timeout)
+    except BaseException:
+        process.kill()
+        process.wait()
+        raise
     if problem is None:
         print(f"{equipment_id} is ready after {time.monotonic() - begin:.1f} s")
         return process
