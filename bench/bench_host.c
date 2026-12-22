@@ -126,6 +126,8 @@ static void add_images(int count)
     SECoP_S_addModule("images", "bench");
     SECoP_S_addPropertyString("description", "large values", "bench");
     SECoP_S_addPropertyJSON("interface_classes", "[]", "bench");
+    /* a poll would replace the values by the empty ones of `keep` */
+    SECoP_S_addPropertyDouble("pollinterval", 0.0, "bench");
     for (i = 0; i < count; i++) {
         snprintf(name, sizeof name, "i%d", i);
         add_parameter(name, keep, MATRIX_DATAINFO);

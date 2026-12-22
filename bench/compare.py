@@ -87,6 +87,9 @@ def side_problem(side, samples, pairs, unavailable):
     """Why the samples of one side are of no use, or None."""
     if side in unavailable:
         return f"no {side}: {unavailable[side]}"
+    if "candidate" in unavailable:
+        # the baseline was not measured
+        return None
     for sample in samples:
         if not sample["valid"]:
             return f"{side} run {sample['pair']}: {sample['problem']}"
@@ -245,26 +248,27 @@ def build_library(sha, log):
         extracted = logged(log, "tar", "-x", "-C", str(source), stdin=archive.stdout)
     if not extracted or archive.returncode != 0:
         raise Unavailable("its source could not be extracted")
-    build = ["cargo", "build", "--locked", "--release", "-p", "must-ffi"]
-    if not logged(log, *build, "--target-dir", str(place / "build"), cwd=source):
+    # named, as cargo would look for one in the folders above, which are this checkout
+    manifest = source / "Cargo.toml"
+    if not manifest.exists():
+        raise Unavailable("it has no Cargo.toml")
+    if not logged(
+        log, "cargo", "build", "--locked", "--release", "-p", "must-ffi",
+        "--manifest-path", str(manifest), "--target-dir", str(place / "build"), cwd=source,
+    ):
         raise Unavailable(f"its library does not build, see {log.name}")
     shutil.copy(place / "build" / "release" / "libmust_ffi.so", library)
     return library
 
 
-def build_harness(libraries, log):
-    """Builds bench_host and loadgen from this checkout; returns their paths. The reason if
-    that fails is that the libraries lack functions, or an error in the programs."""
+def build_harness(library, log):
+    """Builds bench_host and loadgen from this checkout; returns their paths. bench_host is
+    linked with the candidate's library, but that makes no difference to the program."""
     host = TARGET / "compare_host"
-    # which library it is linked with makes no difference, but it must have all functions
-    for library in libraries:
-        if logged(
-            log, "cc", "-O2", "-std=c99", "-Wall", "-Wextra", f"-I{ROOT / 'include'}",
-            str(BENCH / "bench_host.c"), f"-L{library.parent}", "-lSHALLserver64",
-            "-o", str(host),
-        ):
-            break
-    else:
+    if not logged(
+        log, "cc", "-O2", "-std=c99", "-Wall", "-Wextra", f"-I{ROOT / 'include'}",
+        str(BENCH / "bench_host.c"), f"-L{library.parent}", "-lSHALLserver64", "-o", str(host),
+    ):
         text = log.read_text(errors="replace")
         missing = sorted(set(re.findall(r"undefined reference to `(\w+)'", text)))
         if missing:
@@ -404,34 +408,41 @@ def main():
     logs = out / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     # those of an earlier run, and nothing else in a folder that the caller chose
-    for name in ("build-*.log", "[0-9][0-9][0-9]-baseline.log", "[0-9][0-9][0-9]-candidate.log"):
-        for old in logs.glob(name):
+    for old in logs.iterdir():
+        if re.fullmatch(r"(build|\d{3})-(baseline|candidate)\.log|build-harness\.log", old.name):
             old.unlink()
     TARGET.mkdir(exist_ok=True)
 
-    revisions, libraries, unavailable = {}, {}, {}
+    revisions, unavailable, samples = {}, {}, []
     for side in ("baseline", "candidate"):
         ref = getattr(options, side)
-        sha = resolve(ref)
-        revisions[side] = {"ref": ref, "sha": sha}
+        revisions[side] = {"ref": ref, "sha": resolve(ref)}
+        if revisions[side]["sha"] is None:
+            unavailable[side] = f"commit {ref!r} not found" if ref else "none given"
+    libraries = {}
+
+    def build(side):
+        sha = revisions[side]["sha"]
+        if side == "baseline" and sha == revisions["candidate"]["sha"]:
+            libraries[side] = libraries["candidate"]
+        else:
+            libraries[side] = build_library(sha, logs / f"build-{side}.log")
+        revisions[side]["library_sha256"] = digest(libraries[side])
+
+    # without a candidate there is nothing to learn, so it comes first
+    if "candidate" not in unavailable:
         try:
-            if sha is None:
-                raise Unavailable(f"commit {ref!r} not found" if ref else "none given")
-            same = [s for s in libraries if revisions[s]["sha"] == sha]
-            libraries[side] = (
-                libraries[same[0]] if same else build_library(sha, logs / f"build-{side}.log")
-            )
-            revisions[side]["library_sha256"] = digest(libraries[side])
-        except Unavailable as error:
-            unavailable[side] = str(error)
-    samples = []
-    # without a candidate there is nothing to learn
-    if "candidate" in libraries:
-        try:
-            programs = build_harness(reversed(libraries.values()), logs / "build-harness.log")
-            samples = measure_all(*programs, libraries, options.pairs, logs)
+            build("candidate")
+            programs = build_harness(libraries["candidate"], logs / "build-harness.log")
         except Unavailable as error:
             unavailable["candidate"] = str(error)
+    if not unavailable:
+        try:
+            build("baseline")
+        except Unavailable as error:
+            unavailable["baseline"] = str(error)
+    if "candidate" not in unavailable:
+        samples = measure_all(*programs, libraries, options.pairs, logs)
     report = {
         "revisions": revisions,
         "environment": environment(),

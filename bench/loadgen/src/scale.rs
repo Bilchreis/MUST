@@ -189,6 +189,11 @@ fn parameters(description: &Value) -> Option<Parameters> {
     Some(found)
 }
 
+/// Checks that a data report has a value.
+fn has_value(report: &str) -> bool {
+    serde_json::from_str::<Value>(report).is_ok_and(|report| !report[0].is_null())
+}
+
 /// Checks that a report has a complete `<f4` matrix of this size.
 fn is_matrix(report: &str, size: &[u64]) -> bool {
     let Ok(report) = serde_json::from_str::<Value>(report) else {
@@ -296,10 +301,13 @@ impl Client {
             if action == "active" {
                 break;
             }
+            if action.starts_with("error_") && action != "error_update" {
+                return Err(line.trim_end().to_owned());
+            }
             let report = parts.next().unwrap_or("");
             let complete = match (action, missing.remove(name)) {
                 ("update", Some(Some(size))) => is_matrix(report, &size),
-                ("update", Some(None)) => true,
+                ("update", Some(None)) => has_value(report),
                 _ => false,
             };
             if !complete {
@@ -426,6 +434,10 @@ mod tests {
         Missing,
         /// Sends one parameter instead of another in the snapshot.
         Repeated,
+        /// Sends a parameter without a value.
+        NoValue,
+        /// Answers `activate` with an error.
+        Refused,
         /// Has no value for the matrix.
         NoMatrix,
         /// Sends a matrix with fewer bytes than it says.
@@ -452,29 +464,37 @@ mod tests {
 
     fn description() -> Value {
         json!({"modules": {"m": {"accessibles": {
-            "image": {"datainfo": {"type": "matrix", "maxlen": [512, 512]}},
             "value": {"datainfo": {"type": "double"}},
             "w": {"datainfo": {"type": "double"}},
             "fixed": {"datainfo": {"type": "double"}, "constant": 1.0},
             "stop": {"datainfo": {"type": "command"}},
+        }}, "images": {"accessibles": {
+            "image": {"datainfo": {"type": "matrix", "maxlen": [512, 512]}},
+            "count": {"datainfo": {"type": "int"}},
         }}}})
     }
 
+    /// The reports of an activation of the node; the faults are in the module `images`, as
+    /// `m` is checked before.
     fn snapshot(fault: Fault) -> String {
         let size = if fault == Fault::Cut { 100 } else { 1_398_104 };
         let blob = "x".repeat(size);
         let image = format!("[{{\"len\": [512, 512], \"blob\": \"{blob}\"}}, {{}}]");
         let image = match fault {
-            Fault::NoMatrix => "error_update m:image [\"ReadFailed\", \"\", {}]\n".into(),
-            _ => format!("update m:image {image}\n"),
+            Fault::NoMatrix => "error_update images:image [\"ReadFailed\", \"\", {}]\n".into(),
+            _ => format!("update images:image {image}\n"),
         };
-        let w = match fault {
+        let count = match fault {
             Fault::Missing => "",
             Fault::Repeated => "update m:value [1.5, {}]\n",
-            _ => "update m:w [1.5, {}]\n",
+            Fault::NoValue => "update images:count\n",
+            _ => "update images:count [1, {}]\n",
         };
-        format!("{image}update m:value [1.5, {{}}]\n{w}active\n")
+        format!("{M}{image}{count}active\n")
     }
+
+    /// The reports of the module `m`.
+    const M: &str = "update m:value [1.5, {}]\nupdate m:w [1.5, {}]\n";
 
     async fn serve(
         stream: TcpStream,
@@ -494,9 +514,15 @@ mod tests {
                         "ping" => format!("pong {rest} [null, {{}}]\n"),
                         "describe" => format!("describing . {}\n", description()),
                         "activate" if fault == Fault::Silent => String::new(),
+                        "activate" if fault == Fault::Refused => {
+                            "error_activate . [\"InternalError\", \"no\", {}]\n".into()
+                        }
                         "activate" => {
                             active = true;
-                            snapshot(fault).replace("\nactive\n", &format!("\n{line}\n").replace("activate", "active"))
+                            match rest {
+                                "" => snapshot(fault),
+                                module => format!("{M}active {module}\n"),
+                            }
                         }
                         "deactivate" => {
                             active = false;
@@ -569,7 +595,7 @@ mod tests {
     async fn stalled_clients_get_their_snapshot() {
         let addr = node(Fault::None).await;
         let measured = stalled(&addr, 3, Duration::from_millis(200)).await.unwrap();
-        assert_eq!(measured["delivered"], 3 * 3);
+        assert_eq!(measured["delivered"], 3 * 4);
         assert!(measured["payload_bytes"].as_u64().unwrap() > 3 << 20);
         assert_eq!(measured["timeouts"], 0);
         // one per millisecond at most
@@ -580,13 +606,18 @@ mod tests {
     #[tokio::test]
     async fn incomplete_snapshot_is_a_failure() {
         for (fault, problem) in [
-            (Fault::Missing, "snapshot without m:w"),
+            (Fault::Missing, "snapshot without images:count"),
+            (
+                Fault::NoValue,
+                "unexpected in a snapshot: update images:count",
+            ),
             (Fault::Repeated, "unexpected in a snapshot: update m:value "),
             (
                 Fault::NoMatrix,
-                "unexpected in a snapshot: error_update m:image ",
+                "unexpected in a snapshot: error_update images:image ",
             ),
-            (Fault::Cut, "unexpected in a snapshot: update m:image "),
+            (Fault::Cut, "unexpected in a snapshot: update images:image "),
+            (Fault::Refused, "error_activate . "),
         ] {
             let addr = node(fault).await;
             let error = stalled(&addr, 1, Duration::from_millis(20)).await;

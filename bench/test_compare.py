@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 """Tests of compare.py; run with `python3 -m unittest` in this folder."""
 
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import compare
 
@@ -123,7 +125,9 @@ class Compare(unittest.TestCase):
         why = {"candidate": "does not build"}
         self.assertFalse(compare.candidate_usable([], PAIRS, why))
         self.assertFalse(compare.candidate_usable([], PAIRS, {}))
-        self.assertIn("no candidate: does not build", self.unpaired([], why))
+        self.assertEqual(self.unpaired([], why), "no candidate: does not build")
+        both = why | {"baseline": "none given"}
+        self.assertEqual(self.unpaired([], both), "no baseline: none given; no candidate: does not build")
 
     def test_incompatible_samples(self):
         for change, reason in (
@@ -158,7 +162,7 @@ class Revisions(unittest.TestCase):
 class Report(unittest.TestCase):
     def test_unusable_candidate_still_gets_a_report(self):
         with tempfile.TemporaryDirectory() as out:
-            other = Path(out) / "logs" / "other.log"
+            other = Path(out) / "logs" / "build-other.log"
             other.parent.mkdir()
             other.write_text("not ours")
             command = ["./compare.py", "--candidate=no-such-ref", f"--out={out}"]
@@ -168,6 +172,20 @@ class Report(unittest.TestCase):
             self.assertIn("no candidate: commit 'no-such-ref' not found", text)
             self.assertTrue((Path(out) / "report.json").exists())
             self.assertEqual(other.read_text(), "not ours")
+
+
+class Build(unittest.TestCase):
+    def test_revision_without_a_workspace(self):
+        # an empty commit: cargo must not find the workspace of this checkout instead
+        tree = compare.output("git", "hash-object", "-t", "tree", "-w", "/dev/null")
+        environment = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t", "GIT_COMMITTER_NAME": "t",
+                       "GIT_COMMITTER_EMAIL": "t"}
+        with mock.patch.dict(os.environ, environment):
+            commit = compare.output("git", "commit-tree", tree, "-m", "empty")
+        with tempfile.TemporaryDirectory() as scratch:
+            with mock.patch.object(compare, "TARGET", Path(scratch)):
+                with self.assertRaisesRegex(compare.Unavailable, "it has no Cargo.toml"):
+                    compare.build_library(commit, Path(scratch) / "log")
 
 
 class Host(unittest.TestCase):
