@@ -297,10 +297,14 @@ impl<R: AsyncReadExt + Unpin> Incoming<'_, R> {
     /// Passes a WebSocket message on.
     fn receive(&mut self, message: Option<Result<Message, WsError>>) {
         match message {
-            None => self.ended = Some("closed by client".into()),
+            // tungstenite answers a close itself, but reading on would wait without a limit
+            // until a client that does not read has taken the answer
+            None | Some(Ok(Message::Close(_))) => {
+                self.ended = Some("closed by client".into());
+            }
             Some(Ok(Message::Text(text))) => self.feed_message(text.as_bytes()),
             Some(Ok(Message::Binary(data))) => self.feed_message(&data),
-            // tungstenite answers pings and a close itself; after a close the stream ends
+            // tungstenite answers pings itself
             Some(Ok(_)) => {}
             Some(Err(e)) => {
                 let (reason, frame) = websocket::failure(&e);
@@ -1129,7 +1133,8 @@ mod tests {
             end.extend_from_slice(&received[..n]);
             end.drain(..end.len().saturating_sub(8));
         }
-        assert!(connection.drained().await);
+        let drained = tokio::time::timeout(Duration::from_secs(5), connection.drained());
+        assert!(drained.await.expect("not drained"));
         assert_eq!(counted(), (0, 0, false));
         close.cancel();
         assert!(!connection.drained().await);

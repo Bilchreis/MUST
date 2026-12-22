@@ -408,3 +408,15 @@ async fn line_sent_before_the_answer_to_a_close_frame() {
         assert_same(&announced_until_the_end(&mut events).await, &received);
     }
 }
+
+/// A client that closes but does not read on is disconnected all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn client_closes_without_reading() {
+    let n = node(Arc::new(Sim::default())).module(big()).unwrap();
+    let n = n.build().unwrap().spawn(&Handle::current()).unwrap();
+    let mut c = WsClient::connect(&n).await;
+    let mut events = n.subscribe();
+    c.stall().await;
+    c.send_frame(0x88, &1000u16.to_be_bytes()).await;
+    announced_until_the_end(&mut events).await;
+}
