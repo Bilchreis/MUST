@@ -630,6 +630,26 @@ async fn limit_lowered_while_a_change_waits() {
     );
 }
 
+/// A change beyond the limit is rejected when it arrives, also while a change that will
+/// raise the limit is running.
+#[tokio::test]
+async fn limit_about_to_be_raised() {
+    let handler = GatedLimit::new();
+    let n = limited_node(&handler, false);
+    n.update("m", "target_max", Value::Double(150.0)).unwrap();
+    let mut a = Client::connect(n.local_addr()).await;
+    let mut b = Client::connect(n.local_addr()).await;
+    a.send("change m:target_max 200").await;
+    handler.limit_change_started().await;
+    // answered although the module is busy
+    let line = b.request("change m:target 180").await;
+    assert_eq!(error_class(&line), "RangeError", "{line}");
+    handler.gate.add_permits(1);
+    assert!(a.line().await.starts_with("changed m:target_max [200.0,"));
+    let line = b.request("change m:target 180").await;
+    assert!(line.starts_with("changed m:target [180.0,"), "{line}");
+}
+
 /// On a module with concurrent requests (a host in polling mode), a limit without a value
 /// limits nothing, and a change of the limit counts once it is finished.
 #[tokio::test]

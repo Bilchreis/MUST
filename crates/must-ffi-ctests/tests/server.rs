@@ -710,7 +710,7 @@ fn reads_in_close_succession_share_a_getter_call() {
 #[test]
 fn limit_lowered_while_a_getter_hangs() {
     let _serial = serial();
-    for action in ["change", "check"] {
+    for (action, accepted) in [("change", "changed"), ("check", "checked")] {
         let port = free_port();
         // SAFETY: a C test with a port
         check("cb_limit_build", unsafe { c::ctest_cb_limit_build(port) });
@@ -734,7 +734,7 @@ fn limit_lowered_while_a_getter_hangs() {
         assert_eq!(cb_calls(c"target"), 0, "the application is not asked");
         let reply = client.request(&format!("{action} mod1:target 120"));
         assert!(
-            reply.starts_with("che") || reply.starts_with("changed "),
+            reply.starts_with(&format!("{accepted} mod1:target ")),
             "{reply}"
         );
         assert_eq!(cb_calls(c"target"), 1);

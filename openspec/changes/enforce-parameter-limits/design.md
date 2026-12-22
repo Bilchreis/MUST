@@ -16,7 +16,7 @@ Resolve constant postfix parameters from the model. Read all remaining bounds un
 
 Polling C modules run concurrently and skip startup reads. A host may never publish a bound. Keep the existing fallback for missing or failed readings. Hosts must enforce hardware interlocks and coordinate in-flight changes, including between dispatch and getStoredCommand. No serialization or automatic hardware read is introduced.
 
-Keep the public f64 DynLimits interface for callers with floating bounds. Add an exact typed validation path for integer and scaled postfix values including tuple endpoints. Compare static bounds as i64 and avoid rounding the integer operand even on the legacy path. Preserve report decoding.
+Keep the public f64 DynLimits interface for callers with floating bounds. Add an exact typed validation path for integer and scaled postfix values including tuple endpoints. Compare static bounds as i64 and avoid rounding the integer operand even on the legacy path. Preserve report decoding. The JSON parser reads numbers with a fraction or exponent, and integers beyond 64 bits, as f64, so beyond 2^53 such a spelling (`9007199254740993.0`) is rounded before decoding. The rounded integer is what is checked and what the handler gets.
 
 ## Risks / Trade-offs
 

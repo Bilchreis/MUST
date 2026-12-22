@@ -162,8 +162,9 @@ passes the bytes through unchanged; it does not interpret the elements.
   node: that request cannot start until the callback has returned.
 - **Dynamic limits.** A `change` (or `check`) of a parameter is held against its
   `<parameter>_min`, `_max` or `_limits`, when it arrives and again just before the
-  setter is called or the request is stored for `SECoP_S_getStoredCommand[2]`. A value
-  outside gives the client a `RangeError`, and the application is not asked. What counts
+  setter or check function is called or the request is stored for
+  `SECoP_S_getStoredCommand[2]`. A value outside gives the client a `RangeError`, and the
+  application is not asked. What counts
   is the limit's constant, or else the last value read, answered or pushed; integers are
   compared exactly. The application remains responsible for the rest:
   - **A limit without a value limits nothing**, nor does one whose last read failed. A

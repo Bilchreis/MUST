@@ -501,10 +501,7 @@ impl ModuleHandler for ShallModule {
     }
 
     async fn check(&self, ctx: &Ctx, accessible: &str, value: Option<Value>) -> CheckResult {
-        let limits = value
-            .as_ref()
-            .map(|value| LimitCheck::new(ctx, accessible, value));
-        let (full_name, node, function) = match self.accessibles.get(accessible) {
+        let (full_name, node, function, limits) = match self.accessibles.get(accessible) {
             Some(Accessible::Parameter {
                 full_name,
                 info,
@@ -513,11 +510,9 @@ impl ModuleHandler for ShallModule {
                 ..
             }) => {
                 let value = value.ok_or_else(|| internal(format!("{accessible}: no value")))?;
-                (
-                    full_name,
-                    Some(to_variant(proto, value, info, accessible)?),
-                    check,
-                )
+                let limits = LimitCheck::new(ctx, accessible, &value);
+                let node = to_variant(proto, value, info, accessible)?;
+                (full_name, Some(node), check, Some(limits))
             }
             Some(Accessible::Command {
                 full_name,
@@ -527,7 +522,7 @@ impl ModuleHandler for ShallModule {
                 ..
             }) => {
                 let node = argument_variant(info, argument_type.as_ref(), value, accessible)?;
-                (full_name, node, check)
+                (full_name, node, check, None)
             }
             None => return Err(SecopError::new(ErrorClass::NoSuchParameter, accessible)),
         };
