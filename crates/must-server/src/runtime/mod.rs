@@ -795,3 +795,38 @@ fn update_line(module: &str, parameter: &str, entry: &CacheEntry) -> String {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use must_types::DataInfo;
+
+    use super::*;
+    use crate::{Module, NodeBuilder, Parameter};
+
+    #[test]
+    fn activation_does_not_cache_a_missing_value() {
+        let double = DataInfo::from_json(&serde_json::json!({"type": "double"})).unwrap();
+        let module = Module::new("m", "x")
+            .interface_classes([])
+            .parameter(Parameter::new("p", double, "without value").cached())
+            .unwrap();
+        let node = NodeBuilder::new("x", "y")
+            .module(module)
+            .unwrap()
+            .build()
+            .unwrap();
+        let hub = Hub::new(Arc::clone(&node.model), "{}".into());
+        let (tx, mut lines) = mpsc::unbounded_channel();
+        let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+        let id = hub.register(peer, tx, Arc::default(), CancellationToken::new());
+
+        hub.activate(id, None);
+        let line = lines.try_recv().unwrap().line;
+        assert!(
+            line.starts_with("error_update m:p [\"ReadFailed\","),
+            "{line}"
+        );
+        assert_eq!(&*lines.try_recv().unwrap().line, "active");
+        assert!(hub.cached("m", "p").is_none());
+    }
+}

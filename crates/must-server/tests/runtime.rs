@@ -68,13 +68,14 @@ async fn activation_does_not_hit_the_hardware() {
     assert_eq!(sim.reads.load(Ordering::SeqCst), 1);
 }
 
-/// The lines a client gets for an activation request, up to and without `active`.
+/// The lines a client gets for an activation request, up to and without its reply.
 async fn initial_reports(c: &mut Client, request: &str) -> Vec<String> {
+    let reply = request.replacen("activate", "active", 1);
     c.send(request).await;
     let mut lines = Vec::new();
     loop {
         let line = c.line().await;
-        if line == "active" || line.starts_with("active ") {
+        if line == reply {
             return lines;
         }
         lines.push(line);
@@ -104,9 +105,13 @@ async fn activation_during_startup_reports_missing_values() {
             .module(module)
             .unwrap(),
     );
-    while sim.reads.load(Ordering::SeqCst) == 0 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sim.reads.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the startup read");
     let mut events = n.subscribe();
 
     let mut a = Client::connect(n.local_addr()).await;
