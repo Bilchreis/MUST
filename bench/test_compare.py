@@ -188,21 +188,11 @@ class Build(unittest.TestCase):
         self.scratch = Path(scratch.name)
 
     def test_revision_without_a_workspace(self):
-        # an empty commit in a workspace, which cargo must not find instead
-        repository = self.scratch / "repository"
-        target = repository / "target"
-        target.mkdir(parents=True)
-        (repository / "Cargo.toml").write_text("[workspace]\n")
-        identity = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t", "GIT_COMMITTER_NAME": "t",
-                    "GIT_COMMITTER_EMAIL": "t"}
-        with (
-            mock.patch.multiple(compare, ROOT=repository, TARGET=target),
-            mock.patch.dict(os.environ, identity),
-        ):
-            compare.output("git", "init", "--quiet")
-            compare.output("git", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "t")
+        # the empty tree, which git knows without a commit
+        tree = compare.output("git", "hash-object", "-t", "tree", "/dev/null")
+        with mock.patch.object(compare, "TARGET", self.scratch):
             with self.assertRaisesRegex(compare.Unavailable, "it has no Cargo.toml"):
-                compare.build_library(compare.resolve("HEAD"), self.scratch / "log")
+                compare.build_library(tree, self.scratch / "log")
 
     def cargo_build(self, name):
         manifest = self.scratch / "Cargo.toml"
