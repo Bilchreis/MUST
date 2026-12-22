@@ -444,3 +444,21 @@ async fn close_during_a_snapshot_is_answered() {
         assert_same(&announced_until_the_end(&mut events).await, &received);
     }
 }
+
+/// A line is not announced if the client resets the connection before it was sent, even
+/// right after a close frame. Not on Windows, which may take the whole line at once.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn line_cut_off_by_a_reset_after_a_close() {
+    let n = node(Arc::new(Sim::default())).module(big()).unwrap();
+    let n = n.build().unwrap().spawn(&Handle::current()).unwrap();
+    for _ in 0..10 {
+        let mut c = WsClient::connect(&n).await;
+        let mut events = n.subscribe();
+        c.stall().await;
+        c.send_frame(0x88, &1000u16.to_be_bytes()).await;
+        c.stream.set_zero_linger().unwrap();
+        drop(c);
+        assert_same(&announced_until_the_end(&mut events).await, &[]);
+    }
+}
