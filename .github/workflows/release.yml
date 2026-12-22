@@ -95,18 +95,22 @@ jobs:
             exit 1
           fi
           # a re-run replaces the archives of the existing draft, never of a published release
-          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2> /dev/null); then
-            if [ "$draft" != "true" ]; then
+          if release=$(gh release view "$GITHUB_REF_NAME" --json isDraft,assets 2> error.txt); then
+            if [ "$(jq .isDraft <<< "$release")" != true ]; then
               echo "::error::release $GITHUB_REF_NAME is already published; not replacing its files"
               exit 1
             fi
-            for name in $(gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name'); do
+            names=$(jq -r '.assets[].name' <<< "$release")
+            for name in $names; do
               if [[ " ${archives[*]##*/} " != *" $name "* ]]; then
                 echo "::error::the draft has another file, $name; remove it and run this job again"
                 exit 1
               fi
             done
             gh release upload "$GITHUB_REF_NAME" "${archives[@]}" --clobber
+          elif ! grep -q "release not found" error.txt; then
+            echo "::error::looking for a release failed: $(cat error.txt)"
+            exit 1
           else
             gh release create "$GITHUB_REF_NAME" "${archives[@]}" --draft --verify-tag \
               --title "MUST $VERSION" --generate-notes
