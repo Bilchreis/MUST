@@ -8,5 +8,5 @@
 
 ## 2. Verification and documentation
 
-- [ ] 2.1 Run `cargo test -p must-server --test remote_logging --test protocol --test monitor`. Check Linux x86_64 and Windows x86_64 and i686 in CI.
+- [x] 2.1 Run `cargo test -p must-server --test remote_logging --test protocol --test monitor`. Check Linux x86_64 and Windows x86_64 and i686 in CI.
 - [x] 2.2 Document reset behavior in docs/monitoring-protocol.md.

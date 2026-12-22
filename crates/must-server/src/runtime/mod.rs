@@ -522,7 +522,8 @@ impl Hub {
     }
 
     pub(crate) fn unregister(&self, id: ConnectionId) {
-        let removed = self.lock().conns.remove(&id);
+        let mut state = self.lock();
+        let removed = state.conns.remove(&id);
         self.forget_logging(removed.as_ref());
     }
 
@@ -818,13 +819,14 @@ fn update_line(module: &str, parameter: &str, entry: &CacheEntry) -> String {
 #[cfg(test)]
 mod tests {
     use must_types::DataInfo;
+    use serde_json::json;
 
     use super::*;
     use crate::{Module, NodeBuilder, Parameter};
 
     #[test]
     fn activation_does_not_cache_a_missing_value() {
-        let double = DataInfo::from_json(&serde_json::json!({"type": "double"})).unwrap();
+        let double = DataInfo::from_json(&json!({"type": "double"})).unwrap();
         let module = Module::new("m", "x")
             .interface_classes([])
             .parameter(Parameter::new("p", double, "without value").cached())
@@ -847,5 +849,33 @@ mod tests {
         );
         assert_eq!(&*lines.try_recv().unwrap().line, "active");
         assert!(hub.cached("m", "p").is_none());
+    }
+
+    #[test]
+    fn logging_connections_are_counted_once() {
+        let node = NodeBuilder::new("x", "y").build().unwrap();
+        let hub = Hub::new(Arc::clone(&node.model), "{}".into());
+        let connect = || {
+            let (tx, _) = mpsc::unbounded_channel();
+            let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+            hub.register(peer, tx, Arc::default(), CancellationToken::new())
+        };
+        let count = || hub.logging.load(Ordering::Acquire);
+        let log = |id, module, level| hub.set_logging(id, module, level, &json!(null));
+        let (a, b) = (connect(), connect());
+        log(b, None, RemoteLevel::Debug);
+        for module in [None, Some("m")] {
+            log(a, module, RemoteLevel::Info);
+            log(a, module, RemoteLevel::Debug);
+            assert_eq!(count(), 2, "{module:?}");
+            hub.identify(a);
+            assert_eq!(count(), 1, "{module:?}");
+            hub.identify(a);
+            assert_eq!(count(), 1, "{module:?}");
+        }
+        hub.unregister(a);
+        assert_eq!(count(), 1);
+        hub.unregister(b);
+        assert_eq!(count(), 0);
     }
 }

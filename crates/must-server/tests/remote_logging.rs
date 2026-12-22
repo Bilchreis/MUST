@@ -140,7 +140,10 @@ async fn only_requesting_connections() {
 /// disconnecting afterwards, must not count as two connections less.
 #[tokio::test]
 async fn identification_turns_off_logging() {
-    for request in [r#"logging  "debug""#, r#"logging t1 "debug""#] {
+    for (request, whole_node) in [
+        (r#"logging  "debug""#, true),
+        (r#"logging t1 "debug""#, false),
+    ] {
         let n = start(node(Arc::new(Sim::default())));
         let mut a = Client::connect(n.local_addr()).await;
         let mut b = Client::connect(n.local_addr()).await;
@@ -159,15 +162,21 @@ async fn identification_turns_off_logging() {
         n.log("t2", AppLogLevel::Info, "three").unwrap();
         assert_eq!(a.line().await, r#"log t2:info "three""#, "{request}");
         assert_eq!(b.line().await, r#"log t1:info "two""#, "{request}");
-        drain(&mut b).await;
+        if whole_node {
+            assert_eq!(b.line().await, r#"log t2:info "three""#);
+        }
 
         a.request("*IDN?").await;
         let mut events = n.subscribe();
         drop(a);
-        while !matches!(
-            events.recv().await.unwrap(),
-            NodeEvent::ClientDisconnected { .. }
-        ) {}
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                events.recv().await.unwrap(),
+                NodeEvent::ClientDisconnected { .. }
+            ) {}
+        })
+        .await
+        .expect("the client disconnects");
         n.log("t1", AppLogLevel::Info, "four").unwrap();
         assert_eq!(b.line().await, r#"log t1:info "four""#, "{request}");
     }
