@@ -31,6 +31,20 @@ changes and implemented in this order:
 13. `add-logging-messages` – SECoP remote logging (`must-server`, done)
 14. `add-tui-secop-check` – the TUI's detail view checks a node's description with the
     SECoP checker (`secop-check`) and lists its findings (`must-tui`, done)
+15. `complete-activation-reports` – an activation reports every parameter, also those
+    without a value yet (`must-server`, done)
+16. `reset-identification-state` – `*IDN?` also resets remote logging (`must-server`,
+    done)
+17. `enforce-parameter-limits` – constant and changed limits are enforced, and integers
+    compared exactly (`must-types`, `must-server`, done)
+18. `synchronize-client-state` – monitors show the right clients, also after missed
+    events (`must-monitor`, `must-tui`, done)
+19. `harden-release-ci` – draft releases only after all checks passed on the tagged
+    commit (done)
+20. `track-scalability-regressions` – a weekly comparison of fan-out and stalled
+    activations with the latest release (`bench/`, done)
+21. `bound-activation-snapshots` – the values of an activation are encoded while they
+    are sent, which bounds the memory for clients that do not read (`must-server`, done)
 
 Planned, not started yet:
 
@@ -39,18 +53,6 @@ Planned, not started yet:
   (`must-server`)
 - `add-node-config-files` – nodes built from TOML config files out of registered module
   types, with templates for many modules of one type (`must-config`)
-
-Review follow-ups, planned as separate changes
-
-- `complete-activation-reports` covers missing values during startup.
-- `reset-identification-state` resets logging and activation together.
-- `enforce-parameter-limits` checks known limits and exact integer bounds.
-- `synchronize-client-state` follows the identification reset and restores monitor
-  state after missed events.
-- `harden-release-ci` gates draft releases on checks of the tagged commit.
-- `track-scalability-regressions` compares fan-out and stalled activations.
-- `bound-activation-snapshots` follows activation reports and benchmarking to
-  limit encoded output while preserving message order.
 
 Further runtime optimizations depend on benchmark evidence.
 
