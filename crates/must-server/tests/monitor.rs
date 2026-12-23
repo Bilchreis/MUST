@@ -213,6 +213,47 @@ async fn snapshot_content_without_hardware_reads() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn identification_deactivates_a_connected_client() {
+    let _serial = serial();
+    let n = start(Arc::new(Sim::default()));
+    let mut m = monitor(Options::new("test")).await;
+    let mut c = Client::connect(n.local_addr()).await;
+    // each `client_activated` or `client_deactivated`, with its module
+    let activation = |msg: &ServerMessage| match msg {
+        ServerMessage::Event(Event::ClientActivated { module, .. }) => Some((true, module.clone())),
+        ServerMessage::Event(Event::ClientDeactivated { module, .. }) => {
+            Some((false, module.clone()))
+        }
+        _ => None,
+    };
+    for module in [None, Some("t1".to_owned())] {
+        c.send(&match &module {
+            None => "activate".to_owned(),
+            Some(m) => format!("activate {m}"),
+        })
+        .await;
+        assert_eq!(wait_for(&mut m, activation).await, (true, module));
+        // the second `*IDN?` changes nothing and is not announced: the next event is the
+        // following activation
+        c.send("*IDN?").await;
+        c.send("*IDN?").await;
+        assert_eq!(wait_for(&mut m, activation).await, (false, None));
+
+        let snapshot = monitor(Options::new("later")).await;
+        let clients = &snapshot.snapshot().nodes[0].clients;
+        assert_eq!(clients.len(), 1, "still connected");
+        assert!(!clients[0].active_all);
+        assert_eq!(clients[0].active_modules, Vec::<String>::new());
+    }
+    c.send("activate t2").await;
+    assert_eq!(
+        wait_for(&mut m, activation).await,
+        (true, Some("t2".to_owned()))
+    );
+    n.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn traffic_only_when_subscribed_and_counters_always() {
     let _serial = serial();
     let sim = Arc::new(Sim {

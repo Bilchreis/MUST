@@ -71,7 +71,8 @@ pub enum NodeEvent {
         /// The module, `None` for all.
         module: Option<String>,
     },
-    /// A client deactivated updates of one module or, with `None`, of the whole node.
+    /// A client deactivated updates of one module or, with `None`, of the whole node, also
+    /// by identifying (`*IDN?`) while it had updates activated.
     ClientDeactivated {
         /// The connection.
         id: ConnectionId,

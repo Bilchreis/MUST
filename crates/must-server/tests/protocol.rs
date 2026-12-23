@@ -180,6 +180,32 @@ async fn identification_resets_activation() {
 }
 
 #[tokio::test]
+async fn identification_resets_only_the_requesting_connection() {
+    let (n, _) = start();
+    let mut a = Client::connect(n.local_addr()).await;
+    let mut b = Client::connect(n.local_addr()).await;
+    for request in ["activate", "activate t1"] {
+        let reply = request.replacen("activate", "active", 1);
+        for c in [&mut a, &mut b] {
+            c.send(request).await;
+            while c.line().await != reply {}
+        }
+        for _ in 0..2 {
+            assert_eq!(a.request("*IDN?").await, "ISSE,SECoP,2026-07-07,v2.0");
+        }
+        n.update("t1", "value", must_types::Value::Double(1.0))
+            .unwrap();
+        assert!(b.line().await.starts_with("update t1:value [1.0,"));
+        assert_eq!(a.try_line(Duration::from_millis(300)).await, None);
+        // the second round starts from module-wise activation alone
+        assert_eq!(b.request("deactivate").await, "inactive");
+    }
+    // the connection can activate again
+    a.send("activate t2").await;
+    while a.line().await != "active t2" {}
+}
+
+#[tokio::test]
 async fn describe() {
     let (n, _) = start();
     let mut c = Client::connect(n.local_addr()).await;
