@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use super::actor::{ActorHandle, Job, JobResult};
-use super::{CacheEntry, Hub, Outgoing, QueueStats, RemoteLevel, no_value_yet};
+use super::{CacheEntry, Hub, Outgoing, QueueStats, Queued, RemoteLevel, Snapshot, no_value_yet};
 use crate::events::{ConnectionId, NodeEvent};
 use crate::model::{AccessibleModel, CommandModel, ModuleModel, ParameterModel};
 use crate::protocol::{
@@ -35,6 +35,9 @@ use crate::protocol::{
     split_specifier,
 };
 use crate::websocket::{self, Opened, Socket};
+
+/// Longer lines are not copied to be sent at once with their LF.
+const MAX_COPIED: usize = 16 * 1024;
 
 /// `line` and its LF, in `buf`.
 fn with_lf<'b>(buf: &'b mut Vec<u8>, line: &str) -> &'b [u8] {
@@ -55,7 +58,7 @@ pub(crate) async fn serve(
     websockets: bool,
 ) {
     let _ = stream.set_nodelay(true);
-    let (tx, rx) = mpsc::unbounded_channel::<Outgoing>();
+    let (tx, rx) = mpsc::unbounded_channel::<Queued>();
     let stats = Arc::new(QueueStats::default());
     // cancelled by node stop, by the hub on overflow, or when the client goes away
     let close = stop.child_token();
@@ -116,30 +119,137 @@ enum Sink {
 }
 
 impl Sink {
-    /// Sends one message, with `buf` to build it in; `false` if the connection is gone.
-    async fn send(&mut self, buf: &mut Vec<u8>, line: &str) -> bool {
+    /// Sends one message, with `buf` to build it in; `false` if the connection is gone. Sets
+    /// `taken` once a WebSocket has the whole message: it is sent then even if this is
+    /// cancelled, with the close frame.
+    async fn send(&mut self, buf: &mut Vec<u8>, line: &str, taken: &mut bool) -> bool {
         match self {
+            Self::Tcp(writer) if line.len() > MAX_COPIED => {
+                writer.write_all(line.as_bytes()).await.is_ok()
+                    && writer.write_all(b"\n").await.is_ok()
+            }
             Self::Tcp(writer) => writer.write_all(with_lf(buf, line)).await.is_ok(),
-            Self::WebSocket(sink) => sink.send(Message::text(line)).await.is_ok(),
+            Self::WebSocket(sink) => {
+                if sink.feed(Message::text(line)).await.is_err() {
+                    return false;
+                }
+                *taken = true;
+                sink.flush().await.is_ok()
+            }
         }
     }
 
-    /// Ends the connection; a WebSocket is closed with `frame` first.
-    async fn finish(self, frame: CloseFrame) {
+    /// Ends the connection; a WebSocket is closed with `frame` first. Returns whether
+    /// everything was sent that the WebSocket had taken before.
+    async fn finish(self, frame: CloseFrame) -> bool {
         match self {
             Self::Tcp(mut writer) => {
                 let _ = writer.shutdown().await;
+                false
             }
             Self::WebSocket(mut sink) => {
-                // fails at once when the client closed already
+                let mut sent = false;
                 let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                    if sink.send(Message::Close(Some(frame))).await.is_ok() {
+                    // on its own, as the close frame is refused when the client closed already
+                    sent = sink.flush().await.is_ok();
+                    if !sent {
+                        // a line that came after the client's close is refused, and the
+                        // answer to the close is still to be sent
+                        let _ = sink.flush().await;
+                    } else if sink.send(Message::Close(Some(frame))).await.is_ok() {
                         let _ = sink.close().await;
                     }
                 })
                 .await;
+                sent
             }
         }
+    }
+}
+
+/// Sends what is queued for a connection.
+struct Writer {
+    hub: Arc<Hub>,
+    id: ConnectionId,
+    stats: Arc<QueueStats>,
+    close: CancellationToken,
+    sink: Sink,
+    /// A line and its LF, written at once; reused for every line up to [`MAX_COPIED`].
+    buf: Vec<u8>,
+    /// The line that the sink had taken but not sent when the connection closed.
+    unfinished: Option<Outgoing>,
+}
+
+impl Writer {
+    /// Sends everything from `rx` until the connection closes, and closes it if sending
+    /// fails.
+    async fn run(&mut self, rx: &mut mpsc::UnboundedReceiver<Queued>) {
+        loop {
+            let queued = tokio::select! {
+                () = self.close.cancelled() => return,
+                queued = rx.recv() => match queued {
+                    Some(queued) => queued,
+                    None => return,
+                },
+            };
+            let sent = match queued {
+                Queued::Line(line) => self.send(line).await,
+                Queued::Snapshot(snapshot) => self.send_snapshot(*snapshot).await,
+            };
+            if !sent {
+                self.close.cancel();
+                return;
+            }
+            self.stats.drained.notify_waiters();
+        }
+    }
+
+    /// Sends a snapshot, encoding a line only when the one before is sent.
+    async fn send_snapshot(&mut self, snapshot: Snapshot) -> bool {
+        let hub = Arc::clone(&self.hub);
+        for line in snapshot.into_lines(&hub.model) {
+            let out = Outgoing {
+                line: line.into(),
+                is_update: false,
+                is_log: false,
+            };
+            self.stats.total.fetch_add(out.size(), Ordering::AcqRel);
+            if !self.send(out).await {
+                return false;
+            }
+        }
+        self.stats.snapshot.store(false, Ordering::Release);
+        true
+    }
+
+    /// Sends a line that is counted as queued, and announces it; `false` if the connection
+    /// is closed or gone.
+    async fn send(&mut self, out: Outgoing) -> bool {
+        let mut taken = false;
+        let written = tokio::select! {
+            () = self.close.cancelled() => None,
+            written = self.sink.send(&mut self.buf, &out.line, &mut taken) => Some(written),
+        };
+        let Some(written) = written else {
+            self.unfinished = taken.then_some(out);
+            return false;
+        };
+        self.stats.total.fetch_sub(out.size(), Ordering::AcqRel);
+        if out.is_update {
+            self.stats.updates.fetch_sub(out.size(), Ordering::AcqRel);
+        }
+        if written {
+            announce(&self.hub, self.id, out);
+        }
+        written
+    }
+}
+
+/// Announces a line that was sent.
+fn announce(hub: &Hub, id: ConnectionId, out: Outgoing) {
+    debug!(id, "> {}", out.line);
+    if !out.is_log && hub.observed() {
+        hub.emit(NodeEvent::MessageSent { id, line: out.line });
     }
 }
 
@@ -191,10 +301,14 @@ impl<R: AsyncReadExt + Unpin> Incoming<'_, R> {
     /// Passes a WebSocket message on.
     fn receive(&mut self, message: Option<Result<Message, WsError>>) {
         match message {
-            None => self.ended = Some("closed by client".into()),
+            // tungstenite answers a close itself, but reading on would wait without a limit
+            // until a client that does not read has taken the answer
+            None | Some(Ok(Message::Close(_))) => {
+                self.ended = Some("closed by client".into());
+            }
             Some(Ok(Message::Text(text))) => self.feed_message(text.as_bytes()),
             Some(Ok(Message::Binary(data))) => self.feed_message(&data),
-            // tungstenite answers pings and a close itself; after a close the stream ends
+            // tungstenite answers pings itself
             Some(Ok(_)) => {}
             Some(Err(e)) => {
                 let (reason, frame) = websocket::failure(&e);
@@ -225,7 +339,7 @@ impl Connection {
         source: Source<'_, R>,
         first: &[u8],
         sink: Sink,
-        rx: mpsc::UnboundedReceiver<Outgoing>,
+        rx: mpsc::UnboundedReceiver<Queued>,
         stop: &CancellationToken,
     ) -> String {
         let (failure_tx, failure) = oneshot::channel();
@@ -244,46 +358,32 @@ impl Connection {
     /// Writes the outgoing messages until the connection closes, then ends it.
     fn spawn_writer(
         &self,
-        mut sink: Sink,
-        mut rx: mpsc::UnboundedReceiver<Outgoing>,
+        sink: Sink,
+        mut rx: mpsc::UnboundedReceiver<Queued>,
         failure: oneshot::Receiver<CloseFrame>,
         stop: CancellationToken,
     ) -> JoinHandle<()> {
-        let (hub, stats, close) = (
-            Arc::clone(&self.hub),
-            Arc::clone(&self.stats),
-            self.close.clone(),
-        );
-        let id = self.id;
+        let mut writer = Writer {
+            hub: Arc::clone(&self.hub),
+            id: self.id,
+            stats: Arc::clone(&self.stats),
+            close: self.close.clone(),
+            sink,
+            buf: Vec::new(),
+            unfinished: None,
+        };
         tokio::spawn(async move {
-            // a line and its LF, written at once; reused for every line
-            let mut buf = Vec::new();
-            loop {
-                let out = tokio::select! {
-                    () = close.cancelled() => break,
-                    out = rx.recv() => match out {
-                        Some(out) => out,
-                        None => break,
-                    },
-                };
-                let written = tokio::select! {
-                    () = close.cancelled() => break,
-                    written = sink.send(&mut buf, &out.line) => written,
-                };
-                stats.total.fetch_sub(out.size(), Ordering::AcqRel);
-                if out.is_update {
-                    stats.updates.fetch_sub(out.size(), Ordering::AcqRel);
-                }
-                stats.drained.notify_waiters();
-                if !written {
-                    close.cancel();
-                    break;
-                }
-                debug!(id, "> {}", out.line);
-                if !out.is_log && hub.observed() {
-                    hub.emit(NodeEvent::MessageSent { id, line: out.line });
-                }
-            }
+            writer.run(&mut rx).await;
+            // nothing more is sent: release what is still queued
+            drop(rx);
+            let Writer {
+                hub,
+                id,
+                stats,
+                sink,
+                unfinished,
+                ..
+            } = writer;
             let frame = match failure.await {
                 Ok(frame) => frame,
                 Err(_) if stop.is_cancelled() => {
@@ -294,7 +394,11 @@ impl Connection {
                 }
                 Err(_) => websocket::close_frame(CloseCode::Normal, ""),
             };
-            sink.finish(frame).await;
+            if sink.finish(frame).await
+                && let Some(out) = unfinished
+            {
+                announce(&hub, id, out);
+            }
         })
     }
 
@@ -351,12 +455,17 @@ impl Connection {
         }
     }
 
-    /// Waits until the outgoing queue is within its limit; `false` if the connection closed.
+    /// Waits until the outgoing queue is within its limit and holds no snapshot; `false` if
+    /// the connection closed.
     async fn drained(&self) -> bool {
         let limit = self.hub.model.options.max_outgoing_bytes;
-        while self.stats.total.load(Ordering::Acquire) > limit {
+        let full = || {
+            self.stats.snapshot.load(Ordering::Acquire)
+                || self.stats.total.load(Ordering::Acquire) > limit
+        };
+        while full() {
             let drained = self.stats.drained.notified();
-            if self.stats.total.load(Ordering::Acquire) <= limit {
+            if !full() {
                 break;
             }
             tokio::select! {
@@ -364,7 +473,8 @@ impl Connection {
                 () = drained => {}
             }
         }
-        true
+        // it may have closed just after it drained
+        !self.close.is_cancelled()
     }
 
     fn closed_reason(&self) -> String {
@@ -839,6 +949,13 @@ mod tests {
         }
     }
 
+    fn line(queued: Option<Queued>) -> Arc<str> {
+        match queued {
+            Some(Queued::Line(out)) => out.line,
+            _ => panic!("no line"),
+        }
+    }
+
     /// The outgoing queue is set directly: how much an unread socket absorbs depends on
     /// the operating system.
     #[tokio::test]
@@ -903,8 +1020,8 @@ mod tests {
         client.write_all(b"read m:value\n").await.unwrap();
         pause().await;
         handler.gate.add_permits(1);
-        let first = outgoing.recv().await.unwrap();
-        assert!(first.line.starts_with("reply m:value "), "{}", first.line);
+        let first = line(outgoing.recv().await);
+        assert!(first.starts_with("reply m:value "), "{first}");
         pause().await;
         assert_eq!(
             handler.reads.load(Ordering::SeqCst),
@@ -916,12 +1033,115 @@ mod tests {
         stats.total.store(0, Ordering::Release);
         stats.drained.notify_waiters();
         handler.gate.add_permits(1);
-        let second = outgoing.recv().await.unwrap();
-        assert!(second.line.starts_with("reply m:value "), "{}", second.line);
+        let second = line(outgoing.recv().await);
+        assert!(second.starts_with("reply m:value "), "{second}");
         assert_eq!(handler.reads.load(Ordering::SeqCst), 2);
 
         drop(client);
         assert_eq!(serving.await.unwrap(), "closed by client");
         close.cancel();
+    }
+
+    /// A hub with the cached strings `a` to `e` of 4 MiB each, more than the sockets of a
+    /// client take that does not read, and a connection of it. (Windows may take the first
+    /// one as a whole.)
+    async fn large_strings() -> (Arc<Hub>, TcpStream, TcpStream) {
+        let mut module = Module::new("m", "a module").interface_classes([]);
+        for name in ["a", "b", "c", "d", "e"] {
+            let info = DataInfo::string().build().unwrap();
+            let text = Value::String("x".repeat(4 << 20));
+            let parameter = Parameter::new(name, info, "text").cached();
+            module = module.parameter(parameter.initial_value(text)).unwrap();
+        }
+        let node = NodeBuilder::new("n", "a node").module(module).unwrap();
+        let node = node.build().unwrap();
+        let hub = Hub::new(Arc::clone(&node.model), "{}".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let client = socket.connect(listener.local_addr().unwrap());
+        let client = client.await.unwrap();
+        (Arc::new(hub), client, listener.accept().await.unwrap().0)
+    }
+
+    /// What a client did not take of its snapshot is released with the connection.
+    #[tokio::test]
+    async fn closed_connection_releases_its_snapshot() {
+        let (hub, mut client, stream) = large_strings().await;
+        let mut events = hub.events.subscribe();
+        let peer = stream.peer_addr().unwrap();
+        let actors = Arc::new(HashMap::new());
+        let stop = CancellationToken::new();
+        let serving = tokio::spawn(serve(Arc::clone(&hub), actors, stream, peer, stop, false));
+
+        client.write_all(b"activate\n").await.unwrap();
+        while !matches!(
+            events.recv().await.unwrap(),
+            NodeEvent::ClientActivated { .. }
+        ) {}
+        let captured = Arc::downgrade(&hub.cached("m", "e").unwrap());
+        let reading = Value::String("new".into()).into();
+        hub.publish_value("m", "e", reading).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(captured.upgrade().is_some(), "still to be sent");
+        drop(client);
+        serving.await.unwrap();
+        assert!(captured.upgrade().is_none(), "released");
+    }
+
+    /// Only the line being sent counts of a snapshot, and nothing once it is sent. After the
+    /// connection closed no request is taken, even if the queue drained at the same time.
+    #[tokio::test]
+    async fn snapshot_is_counted_line_by_line() {
+        let (hub, mut client, stream) = large_strings().await;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let stats = Arc::new(QueueStats::default());
+        let close = CancellationToken::new();
+        let peer = stream.peer_addr().unwrap();
+        let id = hub.register(peer, tx, Arc::clone(&stats), close.clone());
+        let connection = Connection {
+            hub: Arc::clone(&hub),
+            actors: Arc::default(),
+            id,
+            stats: Arc::clone(&stats),
+            close: close.clone(),
+        };
+        let mut writer = Writer {
+            hub: Arc::clone(&hub),
+            id,
+            stats: Arc::clone(&stats),
+            close: close.clone(),
+            sink: Sink::Tcp(stream.into_split().1),
+            buf: Vec::new(),
+            unfinished: None,
+        };
+        let counted = || {
+            let load = |n: &AtomicUsize| n.load(Ordering::Acquire);
+            let snapshot = stats.snapshot.load(Ordering::Acquire);
+            (load(&stats.total) >> 20, load(&stats.updates), snapshot)
+        };
+
+        hub.activate(id, None);
+        assert_eq!(counted(), (0, 0, true));
+        let writing = tokio::spawn(async move { writer.run(&mut rx).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(counted(), (4, 0, true), "one line");
+        let drained = tokio::time::timeout(Duration::from_millis(50), connection.drained());
+        assert!(drained.await.is_err(), "no request is taken");
+
+        let mut received = vec![0; 1 << 20];
+        let mut end = Vec::new();
+        while !end.ends_with(b"\nactive\n") {
+            let n = client.read(&mut received).await.unwrap();
+            assert_ne!(n, 0, "closed");
+            end.extend_from_slice(&received[..n]);
+            end.drain(..end.len().saturating_sub(8));
+        }
+        let drained = tokio::time::timeout(Duration::from_secs(5), connection.drained());
+        assert!(drained.await.expect("not drained"));
+        assert_eq!(counted(), (0, 0, false));
+        close.cancel();
+        assert!(!connection.drained().await);
+        writing.await.unwrap();
     }
 }

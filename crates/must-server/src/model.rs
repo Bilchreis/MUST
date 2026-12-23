@@ -392,6 +392,12 @@ impl NodeBuilder {
     /// Sets how much outgoing data may be buffered for one connection (default 16 MiB).
     /// Above the limit the node stops reading the client's requests; an update that
     /// would exceed it closes the connection.
+    ///
+    /// Of the initial updates after `activate`, only the one being sent is buffered, and
+    /// the client's next request is read when all are sent. They are not copies: until
+    /// they are sent they refer to the node's cached values. So a client that does not
+    /// read them keeps values in memory that were replaced since, once each, in addition
+    /// to the limit.
     pub fn max_outgoing_bytes(mut self, bytes: usize) -> Self {
         self.options.max_outgoing_bytes = bytes;
         self

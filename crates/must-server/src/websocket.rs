@@ -7,9 +7,11 @@
 //! tells the two transports apart and reads the request, so that it can be answered with
 //! `400 Bad Request` when it is no valid upgrade.
 
-use std::io::Cursor;
+use std::io::{self, Cursor, ErrorKind};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, Chain, Join};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Chain, Join};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio_tungstenite::WebSocketStream;
@@ -30,8 +32,34 @@ const MAX_REQUEST: usize = 8 * 1024;
 
 /// A WebSocket connection after the handshake: the bytes the client sent after its
 /// request come first, then the rest of the TCP stream.
-pub(crate) type Socket =
-    WebSocketStream<Join<Chain<Cursor<Vec<u8>>, OwnedReadHalf>, OwnedWriteHalf>>;
+pub(crate) type Socket = WebSocketStream<Join<Chain<Cursor<Vec<u8>>, OwnedReadHalf>, Writer>>;
+
+/// Writes to the TCP stream. A connection reset by the client is reported as a broken pipe:
+/// after a close frame, tungstenite takes a reset for the regular end of the connection, and
+/// flushing would succeed although not everything was sent.
+pub(crate) struct Writer(OwnedWriteHalf);
+
+impl AsyncWrite for Writer {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.0).poll_write(cx, buf);
+        written.map_err(|e| match e.kind() {
+            ErrorKind::ConnectionReset => io::Error::new(ErrorKind::BrokenPipe, e),
+            _ => e,
+        })
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
 
 /// Whether `MUST_WEBSOCKETS` leaves WebSockets on.
 pub(crate) fn enabled_by_environment() -> bool {
@@ -107,7 +135,7 @@ pub(crate) async fn open(mut stream: TcpStream, max_line_length: usize) -> Resul
         .max_frame_size(limit);
     let (reader, writer) = stream.into_split();
     let tail = Cursor::new(first.split_off(used));
-    let socket = tokio::io::join(tail.chain(reader), writer);
+    let socket = tokio::io::join(tail.chain(reader), Writer(writer));
     let socket = WebSocketStream::from_raw_socket(socket, Role::Server, Some(config)).await;
     Ok(Opened::WebSocket(Box::new(socket)))
 }

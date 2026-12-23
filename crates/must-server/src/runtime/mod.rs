@@ -15,6 +15,11 @@
 //! cache lock, so reads do not wait for updates being queued. Whoever takes both takes
 //! the connections lock first.
 //!
+//! `activate` queues its initial updates as one [`Snapshot`]: references to the cached
+//! states of that moment, which the connection's writer turns into lines one by one. So
+//! what is published later follows after them, but the locks are not held while they are
+//! encoded, and their lines never exist all at once.
+//!
 //! A reply answered from the cache (a `read` of a cached parameter) is not ordered
 //! against updates: the value is read, then the reply queued, in two steps, so an update
 //! with a newer value may be queued in between and arrive before the reply carrying the
@@ -26,7 +31,7 @@ mod node;
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
@@ -181,6 +186,66 @@ impl LogFilter {
     }
 }
 
+/// What is queued for a connection.
+pub(crate) enum Queued {
+    Line(Outgoing),
+    /// Boxed, as it would make every queued update larger.
+    Snapshot(Box<Snapshot>),
+}
+const _: () = assert!(size_of::<Queued>() == size_of::<Outgoing>());
+
+/// The reports of an activation and the `active` reply, still to be encoded. The states are
+/// shared with the cache, but one replaced there stays in memory until it is sent.
+pub(crate) struct Snapshot {
+    /// The activated module, or all with `None`.
+    module: Option<String>,
+    /// The state of each of [`reported_parameters`] when it was activated; `None` for one
+    /// without a value.
+    states: Vec<Option<Arc<CacheEntry>>>,
+    /// When it was activated.
+    t: f64,
+}
+
+impl Snapshot {
+    /// The lines in the order they are sent; each is encoded, and its state released, when
+    /// it is taken.
+    pub(crate) fn into_lines(self, model: &NodeModel) -> impl Iterator<Item = String> {
+        let Self { module, states, t } = self;
+        let active = protocol::activation(true, module.as_deref());
+        reported_parameters(model, module)
+            .zip(states)
+            .map(move |((module, parameter), state)| {
+                // for this client only: nothing was read, so nothing is cached
+                let error = || CacheEntry::Error {
+                    error: no_value_yet(),
+                    t,
+                };
+                state.map_or_else(
+                    || update_line(module, parameter, &error()),
+                    |entry| update_line(module, parameter, &entry),
+                )
+            })
+            .chain(std::iter::once_with(move || active))
+    }
+}
+
+/// The module and name of each parameter an activation of `module`, or of all with `None`,
+/// reports: all but constants.
+fn reported_parameters(
+    model: &NodeModel,
+    module: Option<String>,
+) -> impl Iterator<Item = (&str, &str)> {
+    model
+        .modules
+        .iter()
+        .filter(move |(name, _)| module.as_ref().is_none_or(|only| only == *name))
+        .flat_map(|(name, m)| {
+            m.parameters()
+                .filter(|(_, param)| param.constant.is_none())
+                .map(move |(parameter, _)| (name.as_str(), parameter.as_str()))
+        })
+}
+
 /// A line queued for a connection.
 pub(crate) struct Outgoing {
     /// The line without its LF, which the writer adds; shared with the
@@ -209,15 +274,19 @@ fn wire_size(line: &str) -> usize {
 /// Byte counters of a connection's outgoing queue, shared with its writer task.
 #[derive(Default)]
 pub(crate) struct QueueStats {
-    /// All queued bytes; above the limit, the connection's requests are not read.
+    /// All queued bytes, of a snapshot only the line being sent; above the limit, the
+    /// connection's requests are not read.
     pub total: AtomicUsize,
+    /// Whether a snapshot is queued or being sent: until then, the connection's requests
+    /// are not read either, so there is at most one.
+    pub snapshot: AtomicBool,
     /// Queued bytes of unsolicited updates and `log` events; an update that would exceed
     /// the limit closes the connection, a `log` event is dropped.
     pub updates: AtomicUsize,
-    /// Signalled whenever the writer has sent something.
+    /// Signalled whenever the writer has sent a line or a whole snapshot.
     pub drained: Notify,
     /// Set by the hub when an update would exceed the limit and the connection is closed.
-    pub overflowed: std::sync::atomic::AtomicBool,
+    pub overflowed: AtomicBool,
 }
 
 /// The hub's view of one connection.
@@ -225,7 +294,7 @@ struct ConnSink {
     peer: SocketAddr,
     /// When it connected, as UNIX time in seconds.
     connected_at: f64,
-    tx: mpsc::UnboundedSender<Outgoing>,
+    tx: mpsc::UnboundedSender<Queued>,
     stats: Arc<QueueStats>,
     activation: Activation,
     logging: LogFilter,
@@ -266,7 +335,7 @@ impl ConnSink {
             self.stats.updates.fetch_add(out.size(), Ordering::AcqRel);
         }
         // a send error means the writer is gone; the connection is being closed anyway
-        let _ = self.tx.send(out);
+        let _ = self.tx.send(Queued::Line(out));
     }
 }
 
@@ -525,7 +594,7 @@ impl Hub {
     pub(crate) fn register(
         &self,
         peer: SocketAddr,
-        tx: mpsc::UnboundedSender<Outgoing>,
+        tx: mpsc::UnboundedSender<Queued>,
         stats: Arc<QueueStats>,
         close: CancellationToken,
     ) -> ConnectionId {
@@ -613,16 +682,13 @@ impl Hub {
     }
 
     /// Activates updates for one or all modules, queueing the initial updates from the
-    /// cache and then the `active` reply. A parameter without a cached state gets an
+    /// cache and then the `active` reply, as a [`Snapshot`]. A parameter without a cached state gets an
     /// `error_update`: clients rely on a report of every parameter before `active`.
     pub(crate) fn activate(&self, id: ConnectionId, module: Option<&str>) {
         let mut state = self.lock();
         let Some(conn) = state.conns.get_mut(&id) else {
             return;
         };
-        // under the connections lock, so no update is queued between these and the
-        // reply, and none is missed
-        let cache = self.read_cache();
         match module {
             None => {
                 conn.activation.all = true;
@@ -633,36 +699,22 @@ impl Hub {
                 conn.activation.excluded.remove(m);
             }
         }
-        for (mname, m) in &self.model.modules {
-            if module.is_some_and(|only| only != mname) {
-                continue;
-            }
-            for (pname, param) in m.parameters() {
-                if param.constant.is_some() {
-                    continue;
-                }
-                let line = match cache_get(&cache, mname, pname) {
-                    Some(entry) => update_line(mname, pname, entry),
-                    // for this client only: nothing was read, so nothing is cached
-                    None => update_line(
-                        mname,
-                        pname,
-                        &CacheEntry::Error {
-                            error: no_value_yet(),
-                            t: now(),
-                        },
-                    ),
-                };
-                conn.push(line.into(), false);
-            }
-        }
-        conn.push(protocol::activation(true, module).into(), false);
+        let module = module.map(str::to_owned);
+        // under the connections lock, so no update is queued between these and the
+        // reply, and none is missed
+        let cache = self.read_cache();
+        let states = reported_parameters(&self.model, module.clone())
+            .map(|(m, parameter)| cache.get(m)?.get(parameter).cloned())
+            .collect();
+        conn.stats.snapshot.store(true, Ordering::Release);
+        let _ = conn.tx.send(Queued::Snapshot(Box::new(Snapshot {
+            module: module.clone(),
+            states,
+            t: now(),
+        })));
         drop(cache);
         drop(state);
-        self.emit(NodeEvent::ClientActivated {
-            id,
-            module: module.map(str::to_owned),
-        });
+        self.emit(NodeEvent::ClientActivated { id, module });
     }
 
     /// Deactivates updates for one or all modules and queues the `inactive` reply.
@@ -919,12 +971,15 @@ mod tests {
         let id = hub.register(peer, tx, Arc::default(), CancellationToken::new());
 
         hub.activate(id, None);
-        let line = lines.try_recv().unwrap().line;
+        let Ok(Queued::Snapshot(snapshot)) = lines.try_recv() else {
+            panic!("no snapshot");
+        };
+        let lines: Vec<String> = snapshot.into_lines(&hub.model).collect();
         assert!(
-            line.starts_with("error_update m:p [\"ReadFailed\","),
-            "{line}"
+            lines[0].starts_with("error_update m:p [\"ReadFailed\","),
+            "{lines:?}"
         );
-        assert_eq!(&*lines.try_recv().unwrap().line, "active");
+        assert_eq!(lines[1..], ["active"]);
         assert!(hub.cached("m", "p").is_none());
     }
 

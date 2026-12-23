@@ -117,3 +117,5 @@ The first results, of the version after 0.3.1 against 0.3.1 with ten pairs on a 
 | 8 stalled snapshot readers | 0.044 → 0.044 ms | 0.053 → 0.054 ms | 0.067 → 0.068 ms | | 129.6 → 129.8 MiB |
 
 The flag is an example of one not to believe at once: half of the candidate's ten runs were as fast as the baseline's, the others took 0.14 to 0.22 ms, and two comparisons shortly before showed no difference.
+
+Since then a snapshot is encoded line by line while it is sent. With five pairs against the version before, on a desktop machine, that took the peak memory of the stalled snapshot readers from 133 to 65 MB; latency and throughput did not change by more than they vary.
