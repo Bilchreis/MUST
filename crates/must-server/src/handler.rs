@@ -104,6 +104,17 @@ impl Ctx {
         self.hub.publish_error(&self.module, parameter, error);
     }
 
+    /// Checks a value against the dynamic limits of a parameter of this module (its `_min`,
+    /// `_max` or `_limits`) as they are now; a limit without a value limits nothing.
+    ///
+    /// The node does this before it calls [`ModuleHandler::change`] or
+    /// [`ModuleHandler::check`]. A handler that then waits, e.g. for an earlier call that
+    /// has timed out but not returned, should do it again before it uses the value.
+    pub fn check_limits(&self, parameter: &str, value: &Value) -> Result<(), SecopError> {
+        self.hub
+            .check_dynamic_limits(&self.module, parameter, value)
+    }
+
     /// Reads a parameter of this module the way a poll does and publishes the result: it
     /// shares a running read of the parameter if there is one, otherwise it calls
     /// [`ModuleHandler::read`] once, also for every request waiting to read the parameter.

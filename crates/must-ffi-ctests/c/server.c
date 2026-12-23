@@ -451,6 +451,47 @@ int ctest_cb_hang_build(unsigned short port, double pollinterval)
     return 0;
 }
 
+/* counted like a call of the setter */
+static void check_cb(const char* name, const CSECoPbaseType* pValue, enum SECoP_S_error* piError)
+{
+    (void)name;
+    (void)pValue;
+    ++g_cb_target;
+    *piError = SECoP_S_SUCCESS;
+}
+
+/* node timeout 2 s: mod1 with a, target, which is checkable, and target_max (200). All have
+   values, so nothing is read at startup */
+int ctest_cb_limit_build(unsigned short port)
+{
+    g_cb_released = 0;
+    g_cb_a = g_cb_b = g_cb_c = g_cb_target = 0;
+    OK(SECoP_S_initLibrary(NULL, 0, 1, "cbc"));
+    OK(SECoP_S_createNode2("cbc", "limits after a timeout", "127.0.0.1", port, "cbc"));
+    OK(SECoP_S_addPropertyDouble("timeout", 2.0, "cbc"));
+    OK(SECoP_S_addModule("mod1", "cbc"));
+    OK(SECoP_S_addPropertyString("description", "module", "cbc"));
+    OK(SECoP_S_addPropertyDouble("pollinterval", 0.0, "cbc"));
+    OK(add_cb_param("a"));
+    OK(SECoP_S_addWritableParameter("target", get_cb, set_cb, "cbc"));
+    OK(SECoP_S_addPropertyString("description", "target", "cbc"));
+    OK(SECoP_S_addPropertyJSON("datainfo", "{\"type\":\"double\"}", "cbc"));
+    OK(SECoP_S_setCheckFunction(check_cb, "cbc"));
+    OK(add_cb_param("target_max"));
+    OK(SECoP_S_updateParameter2("cbc:mod1:a", "1", -1, NULL, 0, NAN));
+    OK(SECoP_S_updateParameter2("cbc:mod1:target", "1", -1, NULL, 0, NAN));
+    OK(SECoP_S_updateParameter2("cbc:mod1:target_max", "200", -1, NULL, 0, NAN));
+    CHECK(complete("cbc") >= 0);
+    return 0;
+}
+
+/* lowers target_max to 150 */
+int ctest_cb_lower_limit(void)
+{
+    OK(SECoP_S_updateParameter2("cbc:mod1:target_max", "150", -1, NULL, 0, NAN));
+    return 0;
+}
+
 int ctest_cb_calls(const char* parameter)
 {
     switch (parameter[0]) {
@@ -835,7 +876,8 @@ static enum SECoP_S_error add_conc_param(const char* name, int writable)
 
 /* kind 0: mod1 with p0 to p3 and target, not polled;
    kind 1: mod1 with value, polled every 0.2 s;
-   kind 2: mod1 with value, p0 and target, polled every 0.2 s */
+   kind 2: mod1 with value, p0 and target, polled every 0.2 s;
+   kind 3: mod1 with target and target_max, not polled */
 int ctest_conc_build(unsigned short port, int kind)
 {
     g_fetched_count = 0;
@@ -843,19 +885,21 @@ int ctest_conc_build(unsigned short port, int kind)
     OK(SECoP_S_createNode2("cn", "concurrent requests", "127.0.0.1", port, "conc"));
     OK(SECoP_S_addModule("mod1", "conc"));
     OK(SECoP_S_addPropertyString("description", "polled module", "conc"));
-    OK(SECoP_S_addPropertyDouble("pollinterval", kind == 0 ? 0.0 : 0.2, "conc"));
+    OK(SECoP_S_addPropertyDouble("pollinterval", kind == 0 || kind == 3 ? 0.0 : 0.2, "conc"));
     if (kind == 0) {
         OK(add_conc_param("p0", 0));
         OK(add_conc_param("p1", 0));
         OK(add_conc_param("p2", 0));
         OK(add_conc_param("p3", 0));
     }
-    if (kind != 0)
+    if (kind == 1 || kind == 2)
         OK(add_conc_param("value", 0));
     if (kind == 2)
         OK(add_conc_param("p0", 0));
     if (kind != 1)
         OK(add_conc_param("target", 1));
+    if (kind == 3)
+        OK(add_conc_param("target_max", 1));
     CHECK(complete("conc") >= 0);
     return 0;
 }
@@ -895,13 +939,14 @@ int ctest_conc_none(void)
     return 0;
 }
 
-/* answers the request of that name fetched last */
+/* answers the request of that name fetched last; with an error if the value is NULL */
 int ctest_conc_answer(const char* name, const char* value)
 {
+    enum SECoP_S_error code = value != NULL ? SECoP_S_SUCCESS : SECoP_S_ERROR_COMM_FAILED;
     int i;
     for (i = g_fetched_count - 1; i >= 0; --i) {
         if (g_fetched[i].id != 0 && strcmp(g_fetched[i].name, name) == 0) {
-            OK(SECoP_S_putCommandAnswer2(g_fetched[i].id, SECoP_S_SUCCESS, value, -1, NULL, 0, 0.0));
+            OK(SECoP_S_putCommandAnswer2(g_fetched[i].id, code, value, -1, NULL, 0, 0.0));
             g_fetched[i].id = 0;
             return 0;
         }

@@ -194,6 +194,111 @@ fn dynamic_limits() {
     assert_eq!(i.decode_request(&json!(5), Some(&lim)), Ok(Value::Int(5)));
 }
 
+/// `f64` cannot tell 2⁵³ from 2⁵³ + 1.
+const WIDE: i64 = 1 << 53;
+
+#[test]
+fn integer_limits_are_exact() {
+    for (min, max) in [
+        (-WIDE, WIDE),
+        (i64::MIN + 1, i64::MAX - 1),
+        (i64::MIN, i64::MAX),
+    ] {
+        for info in [
+            info(json!({"type": "int", "min": min, "max": max})),
+            info(json!({"type": "scaled", "scale": 0.1, "min": min, "max": max})),
+        ] {
+            for inside in [min, max] {
+                let value = info.decode(&json!(inside), Mode::Request).unwrap();
+                assert_eq!(value.as_i64(), Some(inside));
+            }
+            let outside = [min.checked_sub(1), max.checked_add(1)];
+            for outside in outside.into_iter().flatten() {
+                let e = info.decode(&json!(outside), Mode::Request).unwrap_err();
+                assert_eq!(e.class, ErrorClass::RangeError);
+                assert!(e.message.starts_with(&outside.to_string()), "{e}");
+                // a report is not checked
+                assert!(info.decode(&json!(outside), Mode::Report).is_ok());
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_dynamic_limits_are_exact() {
+    for of in [Value::Int, Value::Scaled] {
+        for (min, max) in [(-WIDE, WIDE), (i64::MIN + 1, i64::MAX - 1)] {
+            let pair = ValueLimits::from_limits(Value::Tuple(vec![of(min), of(max)])).unwrap();
+            assert_eq!(
+                pair,
+                ValueLimits {
+                    min: Some(of(min)),
+                    max: Some(of(max)),
+                }
+            );
+            assert_eq!(pair.check(&of(min)), Ok(()));
+            assert_eq!(pair.check(&of(max)), Ok(()));
+            let e = pair.check(&of(min - 1)).unwrap_err();
+            assert_eq!(e.class, ErrorClass::RangeError);
+            assert_eq!(
+                e.message,
+                format!("{} is below the dynamic lower limit {min}", min - 1)
+            );
+            let e = pair.check(&of(max + 1)).unwrap_err();
+            assert_eq!(e.class, ErrorClass::RangeError);
+            assert_eq!(
+                e.message,
+                format!("{} is above the dynamic upper limit {max}", max + 1)
+            );
+        }
+    }
+    // no limits, and values that are no numbers
+    assert_eq!(ValueLimits::default().check(&Value::Int(i64::MAX)), Ok(()));
+    let limits = ValueLimits {
+        min: None,
+        max: Some(Value::Int(1)),
+    };
+    assert_eq!(limits.check(&Value::Bool(true)), Ok(()));
+    assert_eq!(limits.check(&Value::Enum(5)), Ok(()));
+    assert_eq!(ValueLimits::from_limits(Value::Int(1)), None);
+    assert_eq!(
+        ValueLimits::from_limits(Value::Tuple(vec![Value::Int(1)])),
+        None
+    );
+}
+
+/// The integer is not rounded to compare it with a floating point limit.
+#[test]
+fn integers_against_floating_point_limits() {
+    let i = info(json!({"type": "int", "min": i64::MIN, "max": i64::MAX}));
+    let check = |value: i64, min: Option<f64>, max: Option<f64>| {
+        i.decode_request(&json!(value), Some(&DynLimits { min, max }))
+            .is_ok()
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let wide = WIDE as f64;
+    assert!(check(WIDE, None, Some(wide)));
+    assert!(!check(WIDE + 1, None, Some(wide)));
+    assert!(check(-WIDE, Some(-wide), None));
+    assert!(!check(-WIDE - 1, Some(-wide), None));
+
+    // fractions, on both sides of 0
+    assert!(check(2, None, Some(2.5)) && !check(3, None, Some(2.5)));
+    assert!(check(3, Some(2.5), None) && !check(2, Some(2.5), None));
+    assert!(check(-3, None, Some(-2.5)) && !check(-2, None, Some(-2.5)));
+    assert!(check(-2, Some(-2.5), None) && !check(-3, Some(-2.5), None));
+    assert!(check(0, Some(-0.0), Some(-0.0)));
+
+    // beyond the integers
+    let end = 9_223_372_036_854_775_808.0;
+    assert!(check(i64::MAX, None, Some(end)) && !check(i64::MAX, Some(end), None));
+    assert!(check(i64::MIN, Some(-end), Some(-end)));
+    assert!(!check(i64::MIN, None, Some(f64::NEG_INFINITY)));
+    assert!(check(i64::MAX, None, Some(f64::INFINITY)));
+    // NaN limits nothing, as before
+    assert!(check(5, Some(f64::NAN), Some(f64::NAN)));
+}
+
 // --- 4.4 string and blob
 
 #[test]

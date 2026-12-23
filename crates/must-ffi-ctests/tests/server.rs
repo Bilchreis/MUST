@@ -483,6 +483,55 @@ fn answers_in_any_order() {
     done(c"conc");
 }
 
+/// A host that never published `target_max` still gets changes of `target`; the limit
+/// counts once the host has answered a request for it.
+#[test]
+fn dynamic_limit_known_only_later() {
+    let _serial = serial();
+    let port = conc_node(3);
+    let (mut c0, mut c1) = (Client::connect(port), Client::connect(port));
+    c0.send("change mod1:target 250");
+    fetch(Some(c"cn:mod1:target"), ACTION_CHANGE);
+    answer(c"cn:mod1:target", c"250");
+    assert!(c0.recv().starts_with("changed mod1:target "));
+
+    // while the host works on the limit, other changes are handed out too
+    c1.send("change mod1:target_max 200");
+    fetch(Some(c"cn:mod1:target_max"), ACTION_CHANGE);
+    c0.send("change mod1:target 240");
+    fetch(Some(c"cn:mod1:target"), ACTION_CHANGE);
+    answer(c"cn:mod1:target_max", c"200");
+    assert!(c1.recv().starts_with("changed mod1:target_max "));
+    answer(c"cn:mod1:target", c"240");
+    assert!(c0.recv().starts_with("changed mod1:target "));
+
+    let reply = c0.request("change mod1:target 250");
+    assert!(reply.starts_with("error_change mod1:target "), "{reply}");
+    assert_eq!(data(&reply)[0], "RangeError");
+    nothing_more();
+
+    // a failed read of the limit suspends it, until there is a value again
+    c1.send("read mod1:target_max");
+    fetch(Some(c"cn:mod1:target_max"), ACTION_READ);
+    // SAFETY: a C test taking a NUL-terminated string and NULL for an error
+    check("conc_answer", unsafe {
+        c::ctest_conc_answer(c"cn:mod1:target_max".as_ptr(), std::ptr::null())
+    });
+    assert!(c1.recv().starts_with("error_read mod1:target_max "));
+    c0.send("change mod1:target 250");
+    fetch(Some(c"cn:mod1:target"), ACTION_CHANGE);
+    answer(c"cn:mod1:target", c"250");
+    assert!(c0.recv().starts_with("changed mod1:target "));
+    c1.send("read mod1:target_max");
+    fetch(Some(c"cn:mod1:target_max"), ACTION_READ);
+    answer(c"cn:mod1:target_max", c"200");
+    assert!(c1.recv().starts_with("reply mod1:target_max "));
+    let reply = c0.request("change mod1:target 250");
+    assert_eq!(data(&reply)[0], "RangeError", "{reply}");
+    nothing_more();
+    done(c"conc");
+}
+
 #[test]
 fn reads_of_one_parameter_merged() {
     let _serial = serial();
@@ -654,6 +703,43 @@ fn reads_in_close_succession_share_a_getter_call() {
     assert_eq!(first, second);
     assert_eq!(cb_calls(c"a"), 1);
     done(c"cbc");
+}
+
+/// A `change` or `check` that waits for a getter that outlived its timeout is held against
+/// the limit at the time the setter or check function would be called.
+#[test]
+fn limit_lowered_while_a_getter_hangs() {
+    let _serial = serial();
+    for (action, accepted) in [("change", "changed"), ("check", "checked")] {
+        let port = free_port();
+        // SAFETY: a C test with a port
+        check("cb_limit_build", unsafe { c::ctest_cb_limit_build(port) });
+        let mut client = Client::connect(port);
+        client.send("read mod1:a");
+        getter_running();
+        assert_eq!(data(&client.recv())[0], "TimeoutError");
+
+        client.send(&format!("{action} mod1:target 180"));
+        settle();
+        // SAFETY: a C test without arguments
+        check("cb_lower_limit", unsafe { c::ctest_cb_lower_limit() });
+        // SAFETY: a C function without arguments
+        unsafe { c::ctest_cb_release() };
+        let reply = client.recv();
+        assert!(
+            reply.starts_with(&format!("error_{action} mod1:target ")),
+            "{reply}"
+        );
+        assert_eq!(data(&reply)[0], "RangeError", "{reply}");
+        assert_eq!(cb_calls(c"target"), 0, "the application is not asked");
+        let reply = client.request(&format!("{action} mod1:target 120"));
+        assert!(
+            reply.starts_with(&format!("{accepted} mod1:target ")),
+            "{reply}"
+        );
+        assert_eq!(cb_calls(c"target"), 1);
+        done(c"cbc");
+    }
 }
 
 fn cb_hang_node(pollinterval: f64) -> u16 {

@@ -192,9 +192,16 @@ fn null() -> variant::Node {
     variant::Node::from_json(&Json::Null).expect("null is a value")
 }
 
-/// Calls a getter (`with_sigma`) or setter with a handle holding `value`.
-fn call_getset(function: GetSet, name: &CString, value: variant::Node, with_sigma: bool) -> Answer {
+/// Calls a getter (without `limits`) or setter with a handle holding `value`.
+fn call_getset(
+    function: GetSet,
+    name: &CString,
+    value: variant::Node,
+    limits: Option<&LimitCheck>,
+) -> Result<Answer, SecopError> {
     let handle = new_handle(value);
+    check_last(limits, handle)?;
+    let with_sigma = limits.is_none();
     let mut data = handle;
     let mut sigma = ptr::null_mut();
     let mut code: c_int = 0;
@@ -215,7 +222,7 @@ fn call_getset(function: GetSet, name: &CString, value: variant::Node, with_sigm
             &raw mut t,
         );
     };
-    collect(code, handle, data, sigma, t)
+    Ok(collect(code, handle, data, sigma, t))
 }
 
 /// Calls a command function.
@@ -247,19 +254,25 @@ fn call_function(
 
 /// Calls a check function with a handle holding `value` (NULL for a command without
 /// argument); only its code counts.
-fn call_check(function: CheckFunction, name: &CString, value: Option<variant::Node>) -> Answer {
+fn call_check(
+    function: CheckFunction,
+    name: &CString,
+    value: Option<variant::Node>,
+    limits: Option<&LimitCheck>,
+) -> Result<Answer, SecopError> {
     let handle = value.map_or(ptr::null_mut(), new_handle);
+    check_last(limits, handle)?;
     let mut code: c_int = 0;
     // SAFETY: an application function with the `SECoP_S_checkFunction` signature; the
     // name, the value and the out pointer are valid for the duration of the call
     unsafe { function(name.as_ptr(), handle, &raw mut code) };
     destroy_handle(handle);
-    Answer {
+    Ok(Answer {
         code,
         value: None,
         sigma: None,
         t: f64::NAN,
-    }
+    })
 }
 
 /// A value for the application: `value` of `info` in a copy of the type `proto`. A
@@ -300,13 +313,53 @@ fn collect(
     answer
 }
 
+/// Checks a requested value against the dynamic limits once more, right before the
+/// application gets it: it may have waited for a call that outlived its timeout, or for a
+/// lock.
+struct LimitCheck {
+    ctx: Ctx,
+    accessible: String,
+    /// The value, if it is a number; only those have dynamic limits.
+    value: Option<Value>,
+}
+
+impl LimitCheck {
+    fn new(ctx: &Ctx, accessible: &str, value: &Value) -> Self {
+        Self {
+            ctx: ctx.clone(),
+            accessible: accessible.to_owned(),
+            value: matches!(value, Value::Double(_) | Value::Int(_) | Value::Scaled(_))
+                .then(|| value.clone()),
+        }
+    }
+
+    fn run(&self) -> Result<(), SecopError> {
+        match &self.value {
+            Some(value) => self.ctx.check_limits(&self.accessible, value),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The last step before a call of the application, after `handle` was made (which may wait
+/// for a lock): runs `limits` and frees the handle if the call must not start.
+fn check_last(
+    limits: Option<&LimitCheck>,
+    handle: *mut variant::CSECoPbaseType,
+) -> Result<(), SecopError> {
+    limits.map_or(Ok(()), LimitCheck::run).inspect_err(|_| {
+        destroy_handle(handle);
+    })
+}
+
 impl ShallModule {
     /// Runs a call of the application on tokio's blocking pool, so a slow function does not
     /// stall the node, once the module's previous call has returned. The node's timeout can
     /// drop this while it waits for the gate: the call never starts and takes no thread.
+    /// `call` may still refuse to call the application, for what changed in the meantime.
     async fn blocking(
         &self,
-        call: impl FnOnce() -> Answer + Send + 'static,
+        call: impl FnOnce() -> Result<Answer, SecopError> + Send + 'static,
     ) -> Result<Answer, SecopError> {
         let gate = Arc::clone(&self.gate).lock_owned().await;
         tokio::task::spawn_blocking(move || {
@@ -314,15 +367,17 @@ impl ShallModule {
             call()
         })
         .await
-        .map_err(|e| internal(format!("the application's function failed: {e}")))
+        .map_err(|e| internal(format!("the application's function failed: {e}")))?
     }
 
-    /// Queues a request for `SECoP_S_getStoredCommand` and waits for its answer.
+    /// Queues a request for `SECoP_S_getStoredCommand`, if its value is within `limits`, and
+    /// waits for its answer.
     async fn request(
         &self,
         action: c_int,
         accessible: &str,
         value: Option<variant::Node>,
+        limits: Option<LimitCheck>,
     ) -> Result<Answer, SecopError> {
         let (reply, answer) = oneshot::channel();
         let id = state::enqueue(
@@ -335,7 +390,8 @@ impl ShallModule {
                 value,
                 reply,
             },
-        )
+            || limits.as_ref().map_or(Ok(()), LimitCheck::run),
+        )?
         .ok_or_else(|| internal("the application has finished using the library"))?;
         // also when the node's timeout drops this future first
         let _queued = state::Queued(id);
@@ -374,15 +430,15 @@ impl ModuleHandler for ShallModule {
         let answer = if self.callbacks {
             let getter = getter.ok_or_else(|| missing("getter", parameter))?;
             let (name, value) = (full_name.clone(), proto.clone());
-            self.blocking(move || call_getset(getter, &name, value, true))
+            self.blocking(move || call_getset(getter, &name, value, None))
                 .await?
         } else {
-            self.request(action::READ, parameter, None).await?
+            self.request(action::READ, parameter, None, None).await?
         };
         answer.reading(info, &self.context, parameter)
     }
 
-    async fn change(&self, _ctx: &Ctx, parameter: &str, value: Value) -> HandlerResult {
+    async fn change(&self, ctx: &Ctx, parameter: &str, value: Value) -> HandlerResult {
         let Some(Accessible::Parameter {
             full_name,
             info,
@@ -395,14 +451,17 @@ impl ModuleHandler for ShallModule {
         };
         // the requested value, for an answer without value
         let requested = (!self.callbacks).then(|| value.clone());
+        let limits = LimitCheck::new(ctx, parameter, &value);
         let node = to_variant(proto, value, info, parameter)?;
         let answer = if self.callbacks {
             let setter = setter.ok_or_else(|| missing("setter", parameter))?;
             let name = full_name.clone();
-            self.blocking(move || call_getset(setter, &name, node, false))
+            self.blocking(move || call_getset(setter, &name, node, Some(&limits)))
                 .await?
         } else {
-            let mut answer = self.request(action::CHANGE, parameter, Some(node)).await?;
+            let mut answer = self
+                .request(action::CHANGE, parameter, Some(node), Some(limits))
+                .await?;
             // an answer without value confirms the requested one
             if answer.value.is_none() {
                 answer.value = requested.map(AnswerValue::Value);
@@ -430,10 +489,10 @@ impl ModuleHandler for ShallModule {
             let name = full_name.clone();
             let result = result_type.clone().unwrap_or_else(null);
             let argument = argument.unwrap_or_else(null);
-            self.blocking(move || call_function(function, &name, argument, result))
+            self.blocking(move || Ok(call_function(function, &name, argument, result)))
                 .await?
         } else {
-            self.request(action::DO, command, argument).await?
+            self.request(action::DO, command, argument, None).await?
         };
         let mut answer = answer;
         answer.check(&self.context, command)?;
@@ -441,8 +500,8 @@ impl ModuleHandler for ShallModule {
         Ok(result.map(|value| answer.into_reading(value)))
     }
 
-    async fn check(&self, _ctx: &Ctx, accessible: &str, value: Option<Value>) -> CheckResult {
-        let (full_name, node, function) = match self.accessibles.get(accessible) {
+    async fn check(&self, ctx: &Ctx, accessible: &str, value: Option<Value>) -> CheckResult {
+        let (full_name, node, function, limits) = match self.accessibles.get(accessible) {
             Some(Accessible::Parameter {
                 full_name,
                 info,
@@ -451,11 +510,9 @@ impl ModuleHandler for ShallModule {
                 ..
             }) => {
                 let value = value.ok_or_else(|| internal(format!("{accessible}: no value")))?;
-                (
-                    full_name,
-                    Some(to_variant(proto, value, info, accessible)?),
-                    check,
-                )
+                let limits = LimitCheck::new(ctx, accessible, &value);
+                let node = to_variant(proto, value, info, accessible)?;
+                (full_name, Some(node), check, Some(limits))
             }
             Some(Accessible::Command {
                 full_name,
@@ -465,7 +522,7 @@ impl ModuleHandler for ShallModule {
                 ..
             }) => {
                 let node = argument_variant(info, argument_type.as_ref(), value, accessible)?;
-                (full_name, node, check)
+                (full_name, node, check, None)
             }
             None => return Err(SecopError::new(ErrorClass::NoSuchParameter, accessible)),
         };
@@ -473,10 +530,11 @@ impl ModuleHandler for ShallModule {
         let answer = if self.callbacks {
             let function = function.ok_or_else(|| missing("check", accessible))?;
             let name = full_name.clone();
-            self.blocking(move || call_check(function, &name, node))
+            self.blocking(move || call_check(function, &name, node, limits.as_ref()))
                 .await?
         } else {
-            self.request(action::CHECK, accessible, node).await?
+            self.request(action::CHECK, accessible, node, limits)
+                .await?
         };
         answer.check(&self.context, accessible)
     }

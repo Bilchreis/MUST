@@ -10,8 +10,8 @@ use indexmap::IndexMap;
 use serde_json::Value as Json;
 
 use super::{
-    DynLimits, Mode, Result, Value, ValueError, check_len, check_range, decode_integer, expected,
-    json_kind,
+    DynLimits, Mode, Number, Result, Value, ValueError, check_len, check_range, decode_integer,
+    expected, json_kind,
 };
 use crate::datainfo::{
     ArrayInfo, BlobInfo, CommandInfo, DataInfo, DoubleInfo, ElementKind, EnumInfo, IntInfo,
@@ -65,31 +65,30 @@ impl DoubleInfo {
     fn decode(&self, json: &Json, mode: Mode, limits: Option<&DynLimits>) -> Result<Value> {
         let value = json.as_f64().ok_or_else(|| expected("a number", json))?;
         if mode == Mode::Request {
-            check_range(value, self.min(), self.max(), limits, value)?;
+            let (min, max) = (self.min().map(Number::Float), self.max().map(Number::Float));
+            check_range(Number::Float(value), min, max, limits)?;
         }
         Ok(Value::Double(value))
     }
 }
 
 impl ScaledInfo {
-    #[allow(clippy::cast_precision_loss)]
     fn decode(&self, json: &Json, mode: Mode, limits: Option<&DynLimits>) -> Result<Value> {
         let raw = decode_integer(json)?;
         if mode == Mode::Request {
-            let (min, max) = (self.min() as f64, self.max() as f64);
-            check_range(raw as f64, Some(min), Some(max), limits, raw)?;
+            let (min, max) = (Number::Integer(self.min()), Number::Integer(self.max()));
+            check_range(Number::Integer(raw), Some(min), Some(max), limits)?;
         }
         Ok(Value::Scaled(raw))
     }
 }
 
 impl IntInfo {
-    #[allow(clippy::cast_precision_loss)]
     fn decode(&self, json: &Json, mode: Mode, limits: Option<&DynLimits>) -> Result<Value> {
         let value = decode_integer(json)?;
         if mode == Mode::Request {
-            let (min, max) = (self.min() as f64, self.max() as f64);
-            check_range(value as f64, Some(min), Some(max), limits, value)?;
+            let (min, max) = (Number::Integer(self.min()), Number::Integer(self.max()));
+            check_range(Number::Integer(value), Some(min), Some(max), limits)?;
         }
         Ok(Value::Int(value))
     }

@@ -15,11 +15,12 @@ use common::{Client, di, error_class, kelvin, parse, status, status_info};
 use must_server::logfiles::LogFiles;
 use must_server::{
     CallResult, CheckResult, Command, Ctx, Discovery, HandlerResult, Module, ModuleHandler,
-    NodeBuilder, Parameter, RunningNode,
+    NodeBuilder, NodeEvent, Parameter, RunningNode,
 };
 use must_types::{DataInfo, ErrorClass, SecopError, Value};
 use serde_json::json;
 use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
 
 /// Accepts every check except a target of 280 and the parameter `hang`; records what
 /// it was asked and whether a `change` was running at the time.
@@ -29,6 +30,8 @@ struct Checker {
     changes: AtomicUsize,
     changing: AtomicUsize,
     overlapped: AtomicUsize,
+    /// A change waits here, if set, instead of taking 300 ms.
+    gate: Option<Semaphore>,
 }
 
 impl Checker {
@@ -49,7 +52,10 @@ impl ModuleHandler for Checker {
     async fn change(&self, _ctx: &Ctx, _parameter: &str, value: Value) -> HandlerResult {
         self.changes.fetch_add(1, Ordering::SeqCst);
         self.changing.fetch_add(1, Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        match &self.gate {
+            Some(gate) => gate.acquire().await.unwrap().forget(),
+            None => tokio::time::sleep(Duration::from_millis(300)).await,
+        }
         self.changing.fetch_sub(1, Ordering::SeqCst);
         Ok(value.into())
     }
@@ -257,6 +263,44 @@ async fn value_beyond_dynamic_limit() {
     let line = c.request("check t1:target 250").await;
     assert!(line.starts_with("error_check t1:target "), "{line}");
     assert_eq!(error_class(&line), "RangeError");
+    assert_eq!(checker.checks().len(), 0, "the handler is not asked");
+}
+
+/// The limit drops while the check waits for the running change of it.
+#[tokio::test]
+async fn limit_lowered_while_a_check_waits() {
+    let checker = Arc::new(Checker {
+        gate: Some(Semaphore::new(0)),
+        ..Checker::default()
+    });
+    let n = start(&checker);
+    let mut a = Client::connect(n.local_addr()).await;
+    let mut b = Client::connect(n.local_addr()).await;
+    a.send("change t1:target_max 200").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while checker.changes.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the change starts");
+    let mut events = n.subscribe();
+    b.send("check t1:target 250").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(
+            events.recv().await.unwrap(),
+            NodeEvent::MessageReceived { .. }
+        ) {}
+    })
+    .await
+    .expect("the request arrives");
+    // it is checked and queued right after that
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    checker.gate.as_ref().unwrap().add_permits(1);
+    let line = b.line().await;
+    assert!(line.starts_with("error_check t1:target "), "{line}");
+    assert_eq!(error_class(&line), "RangeError");
+    assert!(a.line().await.starts_with("changed t1:target_max [200.0,"));
     assert_eq!(checker.checks().len(), 0, "the handler is not asked");
 }
 

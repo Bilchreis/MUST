@@ -392,7 +392,12 @@ impl ModuleShared {
             } => {
                 let result = {
                     let (handler, ctx, p) = (Arc::clone(handler), self.ctx(), parameter.clone());
-                    guarded(hub, async move { handler.change(&ctx, &p, value).await }).await
+                    guarded(hub, async move {
+                        // again: the limits may have changed while the request waited
+                        ctx.check_limits(&p, &value)?;
+                        handler.change(&ctx, &p, value).await
+                    })
+                    .await
                 };
                 let result =
                     result.and_then(|reading| hub.publish_value(module, &parameter, reading));
@@ -421,10 +426,12 @@ impl ModuleShared {
                 // changes nothing: no epoch, no published value
                 let result = {
                     let (handler, ctx) = (Arc::clone(handler), self.ctx());
-                    guarded(
-                        hub,
-                        async move { handler.check(&ctx, &accessible, value).await },
-                    )
+                    guarded(hub, async move {
+                        if let Some(value) = &value {
+                            ctx.check_limits(&accessible, value)?;
+                        }
+                        handler.check(&ctx, &accessible, value).await
+                    })
                     .await
                 };
                 let result =

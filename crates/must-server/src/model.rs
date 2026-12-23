@@ -14,7 +14,7 @@ use std::time::Duration;
 use indexmap::IndexMap;
 use must_types::datainfo::CommandInfo;
 use must_types::{
-    DataInfo, DynLimits, IdentifierError, NameClash, NameScope, Postfix, PostfixError, Value,
+    DataInfo, IdentifierError, NameClash, NameScope, Postfix, PostfixError, Value, ValueLimits,
     validate_identifier,
 };
 use serde_json::Value as Json;
@@ -922,26 +922,24 @@ impl ModuleModel {
 }
 
 impl ParameterModel {
-    /// Current dynamic limits from the cached values of the limit parameters.
-    pub fn dyn_limits(&self, lookup: impl Fn(&str) -> Option<Value>) -> Option<DynLimits> {
-        if self.limit_params.is_empty() {
-            return None;
-        }
-        let mut limits = DynLimits::default();
+    /// The dynamic limits known now, given the current value of a limit parameter, if it
+    /// has one.
+    pub fn dynamic_limits(&self, current: impl Fn(&str) -> Option<Value>) -> ValueLimits {
+        let mut limits = ValueLimits::default();
         for (postfix, name) in &self.limit_params {
-            let Some(value) = lookup(name) else { continue };
+            let Some(value) = current(name) else { continue };
             match postfix {
-                Postfix::Min => limits.min = value.as_f64(),
-                Postfix::Max => limits.max = value.as_f64(),
+                Postfix::Min => limits.min = Some(value),
+                Postfix::Max => limits.max = Some(value),
                 Postfix::Limits => {
-                    if let Some(l) = DynLimits::from_limits(&value) {
+                    if let Some(l) = ValueLimits::from_limits(value) {
                         limits = l;
                     }
                 }
                 Postfix::Enable => {}
             }
         }
-        Some(limits)
+        limits
     }
 }
 

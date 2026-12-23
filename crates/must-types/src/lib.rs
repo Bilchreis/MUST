@@ -64,7 +64,7 @@ pub use identifier::{IdentifierError, NameClash, NameScope, is_custom, validate_
 pub use path::{Path, PathSegment};
 pub use postfix::{Postfix, PostfixError, split_postfix};
 pub use report::{Qualifiers, data_report, error_report};
-pub use value::{DynLimits, Mode, Value, ValueError};
+pub use value::{DynLimits, Mode, Value, ValueError, ValueLimits};
 
 /// Date of the SECoP 2.0 draft MUST implements (commit `a6e90eb` of the specification),
 /// sent as third field of the `*IDN?` reply.
