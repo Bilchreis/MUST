@@ -1,7 +1,7 @@
 name: Pages
 
 # Publishes the guide (mdBook, docs/) with the API docs (cargo doc) under api/ to GitHub
-# Pages on every push to main. CI checks that both build on every push and pull request.
+# Pages on every push to main. CI checks that both build on pull requests and main.
 on:
   push:
     branches: [main]
@@ -29,7 +29,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       # the published crates, without the build tooling and the C conformance tests
-      - run: cargo doc --workspace --no-deps --exclude xtask --exclude must-ffi-ctests
+      - run: cargo doc --locked --workspace --no-deps --exclude xtask --exclude must-ffi-ctests
       - uses: taiki-e/install-action@v2
         with:
           tool: mdbook@0.5.4

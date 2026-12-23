@@ -1,14 +1,16 @@
 name: Release
 
-# Pushing a version tag (v0.2.0) builds the SHALL-named libraries for all targets and
-# attaches them to a draft GitHub Release, which a maintainer reviews and publishes.
+# Pushing a version tag (v0.2.0) runs all checks on the tagged commit. Only if every one
+# succeeds, the distributions they built and checked are attached to a draft GitHub
+# Release, which a maintainer reviews and publishes. Run by hand, it is a rehearsal: the
+# same without the draft.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
-env:
-  CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
+permissions:
+  contents: read
 
 jobs:
   version:
@@ -18,87 +20,100 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
       - id: version
-        shell: bash
         run: |
-          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+          version=$(.github/scripts/version.sh)
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $version in Cargo.toml"
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-  dist:
-    name: dist ${{ matrix.target }}
+  checks:
+    name: checks
     needs: version
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
-    strategy:
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          # 32-bit Windows (32-bit LabVIEW)
-          - os: windows-latest
-            target: i686-pc-windows-msvc
-    env:
-      ARCHIVE: must-shall-${{ needs.version.outputs.version }}-${{ matrix.target }}
+    uses: ./.github/workflows/checks.yml
+    with:
+      release: true
+
+  gate:
+    name: release gate
+    if: always()
+    needs: [version, checks]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # release builds start without a cache, so nothing from other branches ends up in them
-      # SHALL-named libraries, import libraries, must, must-tui and headers
-      - run: cargo xtask dist --target ${{ matrix.target }}
-      # exports against the headers, no Qt or C runtime DLLs, handles across both libraries,
-      # must and must-tui present and `must monitor` starting must-tui
-      - run: cargo xtask check --target ${{ matrix.target }}
-      - name: archive (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Copy-Item -Recurse dist/${{ matrix.target }} $env:ARCHIVE
-          Copy-Item README.md, COMPATIBILITY.md, COPYING, COPYING.LESSER $env:ARCHIVE
-          Compress-Archive -Path $env:ARCHIVE -DestinationPath "$env:ARCHIVE.zip"
-      - name: archive (Linux)
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          cp -r dist/${{ matrix.target }} "$ARCHIVE"
-          cp README.md COMPATIBILITY.md COPYING COPYING.LESSER "$ARCHIVE"
-          tar czf "$ARCHIVE.tar.gz" "$ARCHIVE"
-      - uses: actions/upload-artifact@v5
         with:
-          name: ${{ env.ARCHIVE }}
-          path: ${{ env.ARCHIVE }}.*
-          if-no-files-found: error
+          ref: ${{ github.sha }}
+      - run: .github/scripts/gate.sh "Release gate"
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+      - name: rehearsal
+        if: github.event_name != 'push'
+        run: echo 'Rehearsal, so no draft release is created.' >> "$GITHUB_STEP_SUMMARY"
 
   release:
     name: draft release
-    needs: [version, dist]
+    needs: [version, checks, gate]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v5
         with:
+          pattern: archive-*
+          # each in a folder of its own, so none can replace another
           path: archives
-          merge-multiple: true
       - name: create or update the draft release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          ls -l archives
+          ls -lR archives
+          archives=(
+            "archives/archive-x86_64-unknown-linux-gnu/must-shall-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+            "archives/archive-x86_64-pc-windows-msvc/must-shall-$VERSION-x86_64-pc-windows-msvc.zip"
+            "archives/archive-i686-pc-windows-msvc/must-shall-$VERSION-i686-pc-windows-msvc.zip"
+          )
+          # exactly these, and complete: a damaged download is only a warning
+          tar -tzf "${archives[0]}" > /dev/null
+          unzip -tq "${archives[1]}"
+          unzip -tq "${archives[2]}"
+          if [ "$(find archives -type f | wc -l)" != "${#archives[@]}" ]; then
+            echo "::error::unexpected files among the archives"
+            exit 1
+          fi
+          # the checks were for this commit; the tag must not have moved since
+          tagged=$(gh api "repos/$GH_REPO/commits/tags/$GITHUB_REF_NAME" --jq .sha)
+          if [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "::error::tag $GITHUB_REF_NAME now points to $tagged, but $GITHUB_SHA was checked"
+            exit 1
+          fi
           # a re-run replaces the archives of the existing draft, never of a published release
-          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2> /dev/null); then
-            if [ "$draft" != "true" ]; then
+          # listed, as looking up a draft by its tag reports some failures as "not found"
+          releases=$(gh api --paginate "repos/$GH_REPO/releases" --jq \
+            '.[] | select(.tag_name == env.GITHUB_REF_NAME) | {draft, names: [.assets[].name]}')
+          count=$(jq -s length <<< "$releases")
+          if [ "$count" -gt 1 ]; then
+            echo "::error::there are $count releases of $GITHUB_REF_NAME; remove all but one and run this job again"
+            exit 1
+          elif [ "$count" = 1 ]; then
+            if [ "$(jq .draft <<< "$releases")" != true ]; then
               echo "::error::release $GITHUB_REF_NAME is already published; not replacing its files"
               exit 1
             fi
-            gh release upload "$GITHUB_REF_NAME" archives/* --clobber
+            others=$(jq -r '.names - $ARGS.positional | join(", ")' --args "${archives[@]##*/}" <<< "$releases")
+            if [ -n "$others" ]; then
+              echo "::error::the draft has other files: $others; remove them and run this job again"
+              exit 1
+            fi
+            gh release upload "$GITHUB_REF_NAME" "${archives[@]}" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" archives/* --draft --verify-tag \
-              --title "MUST ${{ needs.version.outputs.version }}" --generate-notes
+            gh release create "$GITHUB_REF_NAME" "${archives[@]}" --draft --verify-tag \
+              --title "MUST $VERSION" --generate-notes
           fi

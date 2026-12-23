@@ -1,0 +1,246 @@
+name: Checks
+
+# The checks that pull requests, main and releases have in common; called by the CI and
+# Release workflows, always for the commit that triggered them.
+on:
+  workflow_call:
+    inputs:
+      release:
+        description: build the distributions without a cache and upload them as archives
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# a caller's env does not reach a called workflow
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  # tests using SHALL's bGUI flag must not open real status TUIs (on Windows, cargo puts
+  # the built must-tui on PATH); the launcher's own tests set MUST_TUI themselves
+  MUST_TUI: "0"
+
+jobs:
+  lint:
+    name: fmt, clippy, cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      # advisories are checked in the Advisories workflow
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check licenses bans sources
+          arguments: --all-features --locked
+
+  docs:
+    name: API docs and guide
+    runs-on: ubuntu-latest
+    env:
+      # broken intra-doc links and other rustdoc warnings fail the build
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo doc --locked --workspace --no-deps
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: mdbook@0.5.4
+      - run: mdbook build docs
+
+  test:
+    name: test ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    # a hanging test must not block CI for hours
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          # 32-bit Windows (32-bit LabVIEW); runs natively on the 64-bit runner
+          - os: windows-latest
+            target: i686-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --locked --workspace --target ${{ matrix.target }}
+      # opening the status TUI in xterm is tested under Xvfb
+      - name: Xvfb and xterm
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q xvfb xterm
+      - name: cargo test
+        shell: bash
+        run: |
+          cargo test --locked --workspace --target ${{ matrix.target }} 2>&1 | tee test.log
+          test "${PIPESTATUS[0]}" -eq 0
+          # make sure tests actually ran on this target, not only compiled
+          grep -E "test result: ok\. [1-9][0-9]* passed" test.log
+      # the manual monitoring session documented in docs/monitoring-protocol.md
+      - name: monitoring session with PowerShell
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --locked --example simple_node --target ${{ matrix.target }}
+          $node = Start-Process -PassThru -FilePath "target/${{ matrix.target }}/debug/examples/simple_node.exe" -ArgumentList '127.0.0.1:0' -RedirectStandardOutput node.out -RedirectStandardError node.err
+          try {
+            $file = "$env:LOCALAPPDATA\must\run\$($node.Id).json"
+            for ($i = 0; $i -lt 60 -and -not (Test-Path $file); $i++) { Start-Sleep -Milliseconds 500 }
+            if (-not (Test-Path $file)) {
+              Get-Content node.out, node.err -ErrorAction SilentlyContinue
+              throw "no registration $file (node exited: $($node.HasExited))"
+            }
+            $reg  = Get-Content $file | ConvertFrom-Json
+            $name = $reg.endpoint.name -replace '^\\\\\.\\pipe\\', ''
+            $pipe = New-Object System.IO.Pipes.NamedPipeClientStream('.', $name, 'InOut')
+            $pipe.Connect(5000)
+            $w = New-Object System.IO.StreamWriter($pipe); $w.AutoFlush = $true
+            $r = New-Object System.IO.StreamReader($pipe)
+            $w.WriteLine('{"type":"hello","version":"1.0","client":"me"}')
+            $welcome = $r.ReadLine(); $snapshot = $r.ReadLine()
+            Write-Output $welcome
+            if (-not $welcome.StartsWith('{"type":"welcome"')) { throw "no welcome: $welcome" }
+            if (-not $snapshot.Contains('"equipment_id":"must-example"')) { throw "unexpected snapshot: $snapshot" }
+          } finally {
+            Stop-Process $node
+          }
+
+  dist:
+    name: dist ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: windows-latest
+            target: i686-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      # release builds start without a cache, so nothing from other branches ends up in them
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ !inputs.release }}
+        with:
+          key: dist-${{ matrix.target }}
+      # SHALL-named libraries, import libraries, must, must-tui and headers
+      - run: cargo xtask dist --target ${{ matrix.target }}
+      # exports against the headers, no Qt or C runtime DLLs, handles across both libraries,
+      # must and must-tui present and `must monitor` starting must-tui
+      - run: cargo xtask check --target ${{ matrix.target }}
+      # a must from dist/ points to the Releases page instead of updating itself
+      - name: must update in dist/
+        shell: bash
+        run: |
+          if dist/${{ matrix.target }}/must update 2> update.err; then exit 1; fi
+          cat update.err
+          grep -q "release archive" update.err
+      # exactly what was checked above, also made (but not kept) outside releases
+      - name: archive
+        shell: bash
+        run: |
+          version=$(.github/scripts/version.sh)
+          archive="must-shall-$version-${{ matrix.target }}"
+          mkdir -p archives "$archive"
+          cp -r dist/${{ matrix.target }}/. README.md COMPATIBILITY.md COPYING COPYING.LESSER "$archive"
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a -tzip "archives/$archive.zip" "$archive"
+          else
+            tar czf "archives/$archive.tar.gz" "$archive"
+          fi
+          ls -l archives
+      - uses: actions/upload-artifact@v5
+        if: ${{ !inputs.release }}
+        with:
+          name: must-shall-${{ matrix.target }}
+          path: dist/${{ matrix.target }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v5
+        if: ${{ inputs.release }}
+        with:
+          name: archive-${{ matrix.target }}
+          path: archives/*
+          if-no-files-found: error
+
+  interop:
+    name: interop with Frappy and secop-checker
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --example simple_node
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      # both pinned for reproducibility
+      - uses: actions/checkout@v7
+        with:
+          repository: SampleEnvironment/frappy
+          ref: f3eacc28b84cd00acbcfb72799f3c37394e46f00
+          path: frappy
+      # the merge of SampleEnvironment/secop-checker#1 into master
+      - uses: actions/checkout@v7
+        with:
+          repository: SampleEnvironment/secop-checker
+          ref: 995f5582a08929235bc8e250eebe3866aba1d086
+          path: secop-checker
+      # all packages pinned; then make sure that they are all that is needed
+      - name: install the Python packages
+        run: |
+          python -m pip install --no-deps -r crates/must-server/tests/interop/requirements.txt
+          python -m pip install --no-index pyyaml requests rich -r frappy/requirements.txt
+          python -m pip check
+      - name: test starting a node
+        working-directory: crates/must-server/tests/interop
+        run: python -m unittest -v
+      - name: start the example node
+        run: python crates/must-server/tests/interop/start_node.py 127.0.0.1:2055 must-example node.log target/debug/examples/simple_node 127.0.0.1:2055
+      # the Frappy client needs only the standard library
+      - name: drive the example node with the Frappy client
+        run: PYTHONPATH=frappy timeout 120 python crates/must-server/tests/interop/frappy_client.py localhost:2055
+      - name: check the example node's description with secop-checker
+        run: PYTHONPATH=secop-checker timeout 60 python crates/must-server/tests/interop/check_describe.py 127.0.0.1:2055
+      - name: share the discovery port with a Frappy node
+        # frappy-server needs a version: git describe finds no tag in this shallow checkout
+        run: |
+          echo 0.0.0+ci > frappy/frappy/RELEASE-VERSION
+          timeout 120 python crates/must-server/tests/interop/frappy_discovery.py target/debug/examples/simple_node frappy
+      - name: log of the example node
+        if: failure()
+        run: cat node.log || true
+
+  # fails unless each job above succeeded: a skipped one would otherwise count as passed
+  passed:
+    name: all checks passed
+    if: always()
+    needs: [lint, docs, test, dist, interop]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - run: .github/scripts/gate.sh Checks
+        env:
+          NEEDS: ${{ toJSON(needs) }}
