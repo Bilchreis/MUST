@@ -167,25 +167,16 @@ async fn snapshot_content_without_hardware_reads() {
     c.request("read t1:value").await;
     let reads = sim.reads.load(Ordering::SeqCst);
 
-    // the endpoint learns of the client from the node's events, a moment after it
-    // connected: take snapshots until it is listed
+    // the first snapshot has the client already
     let address = n.local_addr().to_string();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let (mut m, node) = loop {
-        let m = monitor(Options::new("test")).await;
-        let node = m
-            .snapshot()
-            .nodes
-            .iter()
-            .find(|n| n.address.as_deref() == Some(address.as_str()))
-            .expect("the node in the snapshot")
-            .clone();
-        if !node.clients.is_empty() || Instant::now() > deadline {
-            break (m, node);
-        }
-        drop(m);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    let mut m = monitor(Options::new("test")).await;
+    let node = m
+        .snapshot()
+        .nodes
+        .iter()
+        .find(|n| n.address.as_deref() == Some(address.as_str()))
+        .expect("the node in the snapshot")
+        .clone();
     assert_eq!(
         sim.reads.load(Ordering::SeqCst),
         reads,
@@ -250,6 +241,50 @@ async fn identification_deactivates_a_connected_client() {
         wait_for(&mut m, activation).await,
         (true, Some("t2".to_owned()))
     );
+    n.stop().await;
+}
+
+/// A client that activated all and then deactivated one module: monitors see the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deactivating_one_module_of_all() {
+    let _serial = serial();
+    let n = start(Arc::new(Sim::default()));
+    let mut m = monitor(Options::new("test")).await;
+    let modules: Vec<String> = m.snapshot().nodes[0].structure.as_ref().unwrap()["modules"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    let mut c = Client::connect(n.local_addr()).await;
+    let connected_at = wait_for(&mut m, |msg| match msg {
+        ServerMessage::Event(Event::ClientConnected { client, .. }) => Some(client.connected_at),
+        _ => None,
+    })
+    .await;
+    c.send("activate").await;
+    let activation = |msg: &ServerMessage| match msg {
+        ServerMessage::Event(Event::ClientActivated { module, .. }) => Some((true, module.clone())),
+        ServerMessage::Event(Event::ClientDeactivated { module, .. }) => {
+            Some((false, module.clone()))
+        }
+        _ => None,
+    };
+    assert_eq!(wait_for(&mut m, activation).await, (true, None));
+    c.send("deactivate t1").await;
+    assert_eq!(wait_for(&mut m, activation).await, (false, None));
+    let rest: Vec<String> = modules.into_iter().filter(|m| m != "t1").collect();
+    assert_ne!(rest, Vec::<String>::new());
+    for module in &rest {
+        let expected = (true, Some(module.clone()));
+        assert_eq!(wait_for(&mut m, activation).await, expected);
+    }
+
+    let later = monitor(Options::new("later")).await;
+    let client = &later.snapshot().nodes[0].clients[0];
+    assert!(!client.active_all);
+    assert_eq!(client.active_modules, rest);
+    assert_eq!(client.connected_at, connected_at);
     n.stop().await;
 }
 

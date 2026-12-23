@@ -844,6 +844,148 @@ fn version_error_and_unreachable_processes() {
 }
 
 #[test]
+fn activated_modules_are_in_the_nodes_order() {
+    let mut app = app(); // cryo selected
+    let mut cryo = cryo();
+    cryo.structure = Some(json!({"modules": {"c": {}, "a": {}, "b": {}}}));
+    cryo.clients[0].active_all = false;
+    let id = cryo.clients[0].id;
+    app.update(Msg::Endpoint {
+        key: LABVIEW,
+        msg: EndpointMsg::Refreshed(Snapshot {
+            process: process("LabVIEW.exe", 4242),
+            nodes: vec![cryo],
+            logs: Vec::new(),
+        }),
+    });
+    for module in ["b", "c", "a"] {
+        app.update(Msg::Endpoint {
+            key: LABVIEW,
+            msg: EndpointMsg::Message(ServerMessage::Event(Event::ClientActivated {
+                node: 1,
+                client: id,
+                module: Some(module.into()),
+            })),
+        });
+    }
+    let node = app.selected_node().unwrap();
+    assert_eq!(node.info.clients[0].active_modules, ["c", "a", "b"]);
+}
+
+/// The snapshot of a new connection after lost events: stale clients go, the traffic view
+/// and the logs go on, and nothing is there twice.
+#[test]
+fn refresh_after_lost_events() {
+    let mut app = app(); // cryo selected
+    let subscribed = Effect::Traffic {
+        key: LABVIEW,
+        node: 1,
+        enabled: true,
+    };
+    let effects = press(&mut app, KeyCode::Char('3'));
+    assert!(effects.contains(&subscribed), "{effects:?}");
+    app.update(message(1, Direction::Received, NOW, "read t1:value"));
+    let event = |event| Msg::Endpoint {
+        key: LABVIEW,
+        msg: EndpointMsg::Message(ServerMessage::Event(event)),
+    };
+    // two equal records, received live
+    let twice = log(NOW, "INFO", Some(1), None, "twice");
+    for _ in 0..2 {
+        app.update(event(Event::Log(twice.clone())));
+    }
+    app.update(Msg::Endpoint {
+        key: LABVIEW,
+        msg: EndpointMsg::Message(ServerMessage::Lagged { dropped: 17 }),
+    });
+    assert_eq!(app.visible_logs().len(), 7);
+
+    // the endpoint's buffer no longer has the oldest records
+    let mut cryo = cryo();
+    cryo.clients[0].id = 99;
+    let missed = log(NOW - 1.0, "INFO", Some(1), None, "missed");
+    let snapshot = Snapshot {
+        process: process("LabVIEW.exe", 4242),
+        nodes: vec![cryo],
+        logs: vec![
+            log(NOW - 20.0, "ERROR", Some(2), None, "no datainfo"),
+            missed,
+            twice.clone(),
+            twice,
+        ],
+    };
+    for _ in 0..2 {
+        let msg = Msg::Endpoint {
+            key: LABVIEW,
+            msg: EndpointMsg::Refreshed(snapshot.clone()),
+        };
+        assert_eq!(app.update(msg), std::slice::from_ref(&subscribed));
+        let node = app.selected_node().unwrap();
+        assert_eq!(node.info.clients.len(), 1);
+        assert_eq!(node.info.clients[0].id, 99);
+        assert_eq!(app.visible_traffic().len(), 1);
+        assert_eq!(node.rx_per_second, 2.0);
+        let logs: Vec<&str> = app
+            .visible_logs()
+            .iter()
+            .map(|l| l.record.message.as_str())
+            .collect();
+        let expected = [
+            "library started",
+            "reading value failed",
+            "sensor disconnected",
+            "python node error",
+            "no datainfo",
+            "missed",
+            "twice",
+            "twice",
+        ];
+        assert_eq!(logs, expected);
+    }
+    press(&mut app, KeyCode::Char('1'));
+    assert!(screen(&app, 100, 10).contains("lagged: 17 events dropped"));
+
+    // after a real break the ids may be those of other nodes
+    press(&mut app, KeyCode::Char('3'));
+    app.update(message(1, Direction::Received, NOW, "read t1:value"));
+    assert_eq!(app.visible_traffic().len(), 1);
+    for msg in [
+        EndpointMsg::Closed,
+        EndpointMsg::Connecting {
+            name: "LabVIEW.exe".into(),
+        },
+        EndpointMsg::Connected {
+            process: snapshot.process.clone(),
+            snapshot,
+        },
+    ] {
+        app.update(Msg::Endpoint { key: LABVIEW, msg });
+    }
+    assert_eq!(app.visible_traffic().len(), 0);
+    assert_eq!(app.selected_node().unwrap().rx_per_second, 0.0);
+}
+
+/// A record held back during a refresh of one process arrives after newer ones of another.
+#[test]
+fn late_log_records_are_sorted_in() {
+    let mut app = app();
+    for (key, time, text) in [(PYTHON, NOW + 2.0, "newer"), (LABVIEW, NOW + 1.0, "late")] {
+        let record = log(time, "INFO", None, None, text);
+        app.update(Msg::Endpoint {
+            key,
+            msg: EndpointMsg::Message(ServerMessage::Event(Event::Log(record))),
+        });
+    }
+    press(&mut app, KeyCode::Char('4'));
+    let logs = app.visible_logs();
+    let last: Vec<&str> = logs[logs.len() - 2..]
+        .iter()
+        .map(|l| l.record.message.as_str())
+        .collect();
+    assert_eq!(last, ["late", "newer"]);
+}
+
+#[test]
 fn help_lists_all_bindings() {
     let mut app = app();
     press(&mut app, KeyCode::Char('?'));

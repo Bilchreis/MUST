@@ -134,7 +134,7 @@ impl LineFormatter {
                 env!("CARGO_PKG_VERSION")
             )),
             NodeEvent::Stopped => Some("* node stopped".to_owned()),
-            NodeEvent::ClientConnected { id, peer } => {
+            NodeEvent::ClientConnected { id, peer, .. } => {
                 self.clients.insert(*id, format!("[{id} {peer}]"));
                 Some(format!("* {} connected", self.client(*id)))
             }
@@ -277,7 +277,15 @@ mod tests {
                 .map(|text| format!("{} {text}", timestamp(&at(16, 42, 10, 123))))
         };
         assert_eq!(
-            line(&mut f, NodeEvent::ClientConnected { id: 3, peer }).unwrap(),
+            line(
+                &mut f,
+                NodeEvent::ClientConnected {
+                    id: 3,
+                    peer,
+                    connected_at: 0.0
+                }
+            )
+            .unwrap(),
             "2026-10-27T16:42:10.123+01:00 * [3 192.168.1.20:51234] connected"
         );
         assert_eq!(

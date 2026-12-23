@@ -5,7 +5,8 @@
 //! A client opens with [`ClientMessage::Hello`]; the endpoint answers with
 //! [`ServerMessage::Welcome`] and a [`ServerMessage::Snapshot`], then streams
 //! [`ServerMessage::Event`]s, per-node [`ServerMessage::Counters`] every second, and
-//! [`ServerMessage::Lagged`] when the client fell behind and events were dropped.
+//! [`ServerMessage::Lagged`] when events were dropped, as the client
+//! or the endpoint itself fell behind.
 //!
 //! Minor versions only add optional fields, message types and event kinds. Readers
 //! ignore unknown fields, and unknown message types and event kinds parse as
@@ -103,7 +104,8 @@ pub enum ServerMessage {
         /// Messages sent per second, over the last second.
         tx_per_second: f64,
     },
-    /// This many events were dropped because the monitor did not read fast enough.
+    /// This many events were dropped because the monitor did not read fast enough, or the
+    /// endpoint fell behind a node.
     Lagged {
         /// Number of dropped events.
         dropped: u64,
@@ -206,9 +208,9 @@ pub struct ClientInfo {
     pub peer: String,
     /// When it connected, as UNIX time in seconds.
     pub connected_at: f64,
-    /// Whether updates of all modules are activated.
+    /// Whether the client activated the whole node, and no module is deactivated.
     pub active_all: bool,
-    /// Modules activated one by one.
+    /// Unless `active_all`, every module whose updates it gets, however activated.
     pub active_modules: Vec<String>,
 }
 
@@ -290,7 +292,8 @@ pub enum Event {
         /// Why, e.g. "closed by client".
         reason: String,
     },
-    /// A client activated updates of a module, or of all with `module` absent.
+    /// A client activated updates of a module, or of all with `module` absent, which
+    /// replaces the modules activated before.
     ClientActivated {
         /// The node.
         node: NodeId,
@@ -299,7 +302,9 @@ pub enum Event {
         /// The module, if not all.
         module: Option<String>,
     },
-    /// A client deactivated updates of a module, or of all with `module` absent.
+    /// A client deactivated updates of a module, or of all with `module` absent. All but
+    /// some is sent as all, then a [`ClientActivated`](Self::ClientActivated) for each of
+    /// the others.
     ClientDeactivated {
         /// The node.
         node: NodeId,

@@ -2,7 +2,7 @@
 
 //! The TUI's state and how messages change it. Rendering ([`crate::ui`]) only reads it.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use indexmap::IndexMap;
 use must_monitor::protocol::{
@@ -73,6 +73,9 @@ pub enum EndpointMsg {
         /// Everything known at connection time.
         snapshot: Snapshot,
     },
+    /// Connected anew after events were lost, without a break: the snapshot replaces what was
+    /// known, and messages of the earlier connection no longer come.
+    Refreshed(Snapshot),
     /// A message after the snapshot.
     Message(ServerMessage),
     /// Connecting failed; retried at the next rescan.
@@ -733,52 +736,16 @@ impl App {
                 process.gone_since = None;
             }
             EndpointMsg::Connected { process, snapshot } => {
-                let entry = self.processes.entry(key).or_insert_with(|| Process {
-                    pid: key.0,
-                    name: String::new(),
-                    library_version: String::new(),
-                    link: Link::Connecting,
-                    gone_since: None,
-                    pinned: false,
-                    lagged: 0,
-                    nodes: IndexMap::new(),
-                });
-                entry.name = process.name;
-                entry.library_version = process.library_version;
-                entry.link = Link::Connected;
-                entry.gone_since = None;
-                let old = std::mem::take(&mut entry.nodes);
-                entry.nodes = snapshot
-                    .nodes
-                    .into_iter()
-                    .map(|info| {
-                        let mut node = Node::new(info);
-                        // a reconnect keeps the check; a changed report is checked again
-                        node.check = old.get(&node.info.id).and_then(|n| n.check.clone());
-                        (node.info.id, node)
-                    })
-                    .collect();
-                // the snapshot's log records, merged with the others by time
-                let mut merged: Vec<LogLine> = self.logs.drain(..).collect();
-                merged.extend(
-                    snapshot
-                        .logs
-                        .into_iter()
-                        .map(|record| LogLine { key, record }),
-                );
-                merged.sort_by(|a, b| a.record.time.total_cmp(&b.record.time));
-                let skip = merged.len().saturating_sub(LOG_CAPACITY);
-                self.logs = merged.into_iter().skip(skip).collect();
-                // a reconnect loses any traffic subscription
-                if self.traffic_node.is_some_and(|(k, _)| k == key) {
-                    self.traffic_node = None;
-                }
+                self.connected(key, process, snapshot, false);
+            }
+            EndpointMsg::Refreshed(snapshot) => {
+                self.connected(key, snapshot.process.clone(), snapshot, true);
             }
             EndpointMsg::Message(message) => {
                 if let Some(process) = self.processes.get_mut(&key) {
                     match message {
                         ServerMessage::Event(Event::Log(record)) => {
-                            push_bounded(&mut self.logs, LogLine { key, record }, LOG_CAPACITY);
+                            self.add_log(LogLine { key, record });
                         }
                         other => process.apply(other),
                     }
@@ -807,6 +774,99 @@ impl App {
                 }
             }
         }
+    }
+
+    /// A connection's snapshot replaces what was known of the process. With `refreshed`, its
+    /// nodes are the same as before.
+    fn connected(
+        &mut self,
+        key: ProcessKey,
+        process: ProcessInfo,
+        snapshot: Snapshot,
+        refreshed: bool,
+    ) {
+        let entry = self.processes.entry(key).or_insert_with(|| Process {
+            pid: key.0,
+            name: String::new(),
+            library_version: String::new(),
+            link: Link::Connecting,
+            gone_since: None,
+            pinned: false,
+            lagged: 0,
+            nodes: IndexMap::new(),
+        });
+        entry.name = process.name;
+        entry.library_version = process.library_version;
+        entry.link = Link::Connected;
+        entry.gone_since = None;
+        let mut old = std::mem::take(&mut entry.nodes);
+        entry.nodes = snapshot
+            .nodes
+            .into_iter()
+            .map(|info| {
+                let mut node = Node::new(info);
+                // a reconnect keeps the check; a changed report is checked again
+                if let Some(old) = old.shift_remove(&node.info.id) {
+                    node.check = old.check;
+                    if refreshed {
+                        node.traffic = old.traffic;
+                        node.traffic_total = old.traffic_total;
+                        node.rx_per_second = old.rx_per_second;
+                        node.tx_per_second = old.tx_per_second;
+                    }
+                }
+                (node.info.id, node)
+            })
+            .collect();
+        self.merge_logs(key, snapshot.logs);
+        // a reconnect loses any traffic subscription
+        if self.traffic_node.is_some_and(|(k, _)| k == key) {
+            self.traffic_node = None;
+        }
+    }
+
+    /// Adds a log record by its time: one held back during a refresh comes late.
+    fn add_log(&mut self, line: LogLine) {
+        let later = self
+            .logs
+            .iter()
+            .rev()
+            .take_while(|l| l.record.time > line.record.time)
+            .count();
+        self.logs.insert(self.logs.len() - later, line);
+        if self.logs.len() > LOG_CAPACITY {
+            self.logs.pop_front();
+        }
+    }
+
+    /// Merges a snapshot's log records with the others by time, instead of those already
+    /// received.
+    fn merge_logs(&mut self, key: ProcessKey, records: Vec<LogRecord>) {
+        let mut repeated: HashMap<_, usize> = HashMap::new();
+        for record in &records {
+            *repeated.entry(log_identity(record)).or_default() += 1;
+        }
+        let keep: Vec<bool> = self
+            .logs
+            .iter()
+            .map(|line| match repeated.get_mut(&log_identity(&line.record)) {
+                Some(count) if line.key == key && *count > 0 => {
+                    *count -= 1;
+                    false
+                }
+                _ => true,
+            })
+            .collect();
+        let mut merged: Vec<LogLine> = self
+            .logs
+            .drain(..)
+            .zip(keep)
+            .filter_map(|(line, keep)| keep.then_some(line))
+            .collect();
+        merged.extend(records.into_iter().map(|record| LogLine { key, record }));
+        merged.sort_by(|a, b| a.record.time.total_cmp(&b.record.time));
+        let skip = merged.len().saturating_sub(LOG_CAPACITY);
+        self.logs = merged.into_iter().skip(skip).collect();
     }
 }
 
@@ -945,36 +1005,51 @@ impl Process {
 
     /// A client activated (`on`) or deactivated a module, or all with `module` `None`.
     fn activation(&mut self, node: NodeId, client: ClientId, module: Option<String>, on: bool) {
-        let Some(c) = self.client(node, client) else {
+        let Some(n) = self.nodes.get_mut(&node) else {
+            return;
+        };
+        let structure = n.info.structure.as_ref();
+        let Some(c) = n.info.clients.iter_mut().find(|c| c.id == client) else {
             return;
         };
         match (module, on) {
-            (None, true) => c.active_all = true,
+            (None, true) => {
+                c.active_all = true;
+                c.active_modules.clear();
+            }
             (None, false) => {
                 c.active_all = false;
                 c.active_modules.clear();
             }
             (Some(m), true) => {
                 if !c.active_modules.contains(&m) {
-                    c.active_modules.push(m);
+                    // in the node's order, as in a snapshot: after the active modules
+                    // before it
+                    let modules = structure.and_then(|s| s["modules"].as_object());
+                    let mut at = 0;
+                    for name in modules.into_iter().flat_map(|modules| modules.keys()) {
+                        if *name == m {
+                            break;
+                        }
+                        at += usize::from(c.active_modules.get(at) == Some(name));
+                    }
+                    c.active_modules.insert(at, m);
                 }
             }
             (Some(m), false) => c.active_modules.retain(|x| *x != m),
         }
     }
+}
 
-    fn client(
-        &mut self,
-        node: NodeId,
-        client: ClientId,
-    ) -> Option<&mut must_monitor::protocol::ClientInfo> {
-        self.nodes
-            .get_mut(&node)?
-            .info
-            .clients
-            .iter_mut()
-            .find(|c| c.id == client)
-    }
+/// All of a log record, for comparing.
+pub(crate) fn log_identity(record: &LogRecord) -> (u64, &str, Option<NodeId>, Option<&str>, &str) {
+    (
+        record.time.to_bits(),
+        &record.level,
+        record.node,
+        record.module.as_deref(),
+        &record.message,
+    )
 }
 
 fn push_bounded<T>(queue: &mut VecDeque<T>, item: T, capacity: usize) {

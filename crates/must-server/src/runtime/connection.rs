@@ -61,7 +61,6 @@ pub(crate) async fn serve(
     let close = stop.child_token();
     let id = hub.register(peer, tx, Arc::clone(&stats), close.clone());
     info!(%peer, id, "client connected");
-    hub.emit(NodeEvent::ClientConnected { id, peer });
 
     let mut conn = Connection {
         hub: Arc::clone(&hub),
