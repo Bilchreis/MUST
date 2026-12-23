@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use super::actor::{ActorHandle, Job, JobResult};
-use super::{CacheEntry, Hub, Outgoing, QueueStats, RemoteLevel};
+use super::{CacheEntry, Hub, Outgoing, QueueStats, RemoteLevel, no_value_yet};
 use crate::events::{ConnectionId, NodeEvent};
 use crate::model::{AccessibleModel, CommandModel, ModuleModel, ParameterModel};
 use crate::protocol::{
@@ -501,10 +501,7 @@ impl Connection {
         let result = match hub.cached(module, parameter).as_deref() {
             Some(CacheEntry::Value { report, .. }) => Ok(report.clone()),
             Some(CacheEntry::Error { error, .. }) => Err(error.clone()),
-            None => Err(SecopError::new(
-                ErrorClass::ReadFailed,
-                "no value available yet",
-            )),
+            None => Err(no_value_yet()),
         };
         self.answer("read", "reply", &target, result);
     }

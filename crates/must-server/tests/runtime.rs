@@ -68,6 +68,113 @@ async fn activation_does_not_hit_the_hardware() {
     assert_eq!(sim.reads.load(Ordering::SeqCst), 1);
 }
 
+/// The lines a client gets for an activation request, up to and without its reply.
+async fn initial_reports(c: &mut Client, request: &str) -> Vec<String> {
+    let reply = request.replacen("activate", "active", 1);
+    c.send(request).await;
+    let mut lines = Vec::new();
+    loop {
+        let line = c.line().await;
+        if line == reply {
+            return lines;
+        }
+        lines.push(line);
+    }
+}
+
+#[tokio::test]
+async fn activation_during_startup_reports_missing_values() {
+    let sim = Arc::new(Sim::default());
+    let module = Module::new("m", "x")
+        .interface_classes([])
+        .parameter(Parameter::new(
+            "hang",
+            kelvin(),
+            "the startup read never ends",
+        ))
+        .unwrap()
+        .parameter(Parameter::new("limit", kelvin(), "constant").constant(5.0))
+        .unwrap()
+        .no_polling()
+        .handler_arc(Arc::clone(&sim) as Arc<dyn must_server::ModuleHandler>);
+    let n = start(
+        NodeBuilder::new("x", "y")
+            .log_files(must_server::logfiles::LogFiles::off())
+            .discovery(must_server::Discovery::off())
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .module(module)
+            .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sim.reads.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the startup read");
+    let mut events = n.subscribe();
+
+    let mut a = Client::connect(n.local_addr()).await;
+    let mut b = Client::connect(n.local_addr()).await;
+    for (client, request) in [(&mut a, "activate"), (&mut b, "activate m")] {
+        let initial = initial_reports(client, request).await;
+        assert_eq!(initial.len(), 1, "{initial:?}");
+        assert!(
+            initial[0].starts_with("error_update m:hang [\"ReadFailed\","),
+            "{initial:?}"
+        );
+    }
+    assert_eq!(sim.reads.load(Ordering::SeqCst), 1, "no read on activation");
+    // the error is not a state of the parameter: neither the other client nor the
+    // application hears of it
+    assert_eq!(a.try_line(Duration::from_millis(200)).await, None);
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(event, NodeEvent::Updated { .. }), "{event:?}");
+    }
+
+    n.update("m", "hang", Value::Double(1.5)).unwrap();
+    for client in [&mut a, &mut b] {
+        assert!(client.line().await.starts_with("update m:hang [1.5,"));
+    }
+}
+
+#[tokio::test]
+async fn activation_reports_every_parameter_once() {
+    let sim = Arc::new(Sim::default());
+    let n = start(node(Arc::clone(&sim)));
+    let mut c = Client::connect(n.local_addr()).await;
+    c.request("read t1:broken").await;
+    // twice: the first activation leaves nothing behind that changes the second
+    for _ in 0..2 {
+        let initial = initial_reports(&mut c, "activate").await;
+        let reports: Vec<_> = initial.iter().map(|line| parse(line)).collect();
+        let of = |spec: &str| {
+            let mut found = reports.iter().filter(|(_, s, _)| s == spec);
+            let report = found
+                .next()
+                .map(|(action, _, data)| (action.as_str(), data));
+            assert!(found.next().is_none(), "{spec} sent twice");
+            report
+        };
+        assert_eq!(of("t2:value").unwrap().0, "update");
+        let (action, data) = of("t1:broken").unwrap();
+        assert_eq!(
+            (action, &data[0]),
+            ("error_update", &json!("HardwareError"))
+        );
+        let (action, data) = of("t1:hang").unwrap();
+        assert_eq!((action, &data[0]), ("error_update", &json!("ReadFailed")));
+        assert_eq!(of("t1:serial"), None, "a constant has no updates");
+        // all parameters of `t1` but the constant, and the two of `t2`
+        assert_eq!(reports.len(), 13, "{initial:?}");
+    }
+    assert_eq!(
+        sim.reads.load(Ordering::SeqCst),
+        1,
+        "only the client's read"
+    );
+}
+
 #[tokio::test]
 async fn cached_and_constant_parameters() {
     let sim = Arc::new(Sim::default());
@@ -319,7 +426,12 @@ async fn activation_neither_loses_nor_repeats_updates() {
             break;
         }
         let (action, spec, data) = parse(&line);
-        assert_eq!(action, "update", "{line}");
+        if action == "error_update" {
+            // a parameter nothing was read or pushed for yet
+            assert_eq!(data[0], json!("ReadFailed"), "{line}");
+        } else {
+            assert_eq!(action, "update", "{line}");
+        }
         let previous = initial.insert(spec.clone(), data);
         assert!(previous.is_none(), "{spec} sent twice before active");
     }
@@ -332,6 +444,7 @@ async fn activation_neither_loses_nor_repeats_updates() {
         "t2:status",
     ] {
         assert!(initial.contains_key(spec), "{spec} missing before active");
+        assert_ne!(initial[spec][0], json!("ReadFailed"), "{spec} has a value");
     }
     // the pushed values are 1, 2, ...; any other snapshot value (the initial 4.2) means
     // the client activated before the first push
@@ -400,6 +513,13 @@ async fn polled_values_reach_activated_clients() {
     );
     let mut c = Client::connect(n.local_addr()).await;
     c.send("activate p").await;
+    // the first poll may or may not have come before the activation
+    let initial = c.line().await;
+    assert!(
+        initial.starts_with("error_update p:value [\"ReadFailed\",")
+            || initial.starts_with("update p:value [295.0,"),
+        "{initial}"
+    );
     assert_eq!(c.line().await, "active p");
     assert!(c.line().await.starts_with("update p:value [295.0,"));
     assert!(c.line().await.starts_with("update p:value [295.0,"));

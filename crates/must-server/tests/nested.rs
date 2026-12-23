@@ -270,6 +270,11 @@ async fn nested_updates_reach_activated_clients() {
             break;
         }
         let (action, specifier, data) = parse(&line);
+        if action == "error_update" {
+            // no initial value
+            assert_eq!(data[0], json!("ReadFailed"), "{line}");
+            continue;
+        }
         assert_eq!(action, "update", "{line}");
         updates.insert(specifier, data[0].clone());
     }

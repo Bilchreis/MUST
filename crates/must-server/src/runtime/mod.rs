@@ -539,7 +539,8 @@ impl Hub {
     }
 
     /// Activates updates for one or all modules, queueing the initial updates from the
-    /// cache and then the `active` reply.
+    /// cache and then the `active` reply. A parameter without a cached state gets an
+    /// `error_update`: clients rely on a report of every parameter before `active`.
     pub(crate) fn activate(&self, id: ConnectionId, module: Option<&str>) {
         let mut state = self.lock();
         let Some(conn) = state.conns.get_mut(&id) else {
@@ -566,9 +567,19 @@ impl Hub {
                 if param.constant.is_some() {
                     continue;
                 }
-                if let Some(entry) = cache_get(&cache, mname, pname) {
-                    conn.push(update_line(mname, pname, entry).into(), false);
-                }
+                let line = match cache_get(&cache, mname, pname) {
+                    Some(entry) => update_line(mname, pname, entry),
+                    // for this client only: nothing was read, so nothing is cached
+                    None => update_line(
+                        mname,
+                        pname,
+                        &CacheEntry::Error {
+                            error: no_value_yet(),
+                            t: now(),
+                        },
+                    ),
+                };
+                conn.push(line.into(), false);
             }
         }
         conn.push(protocol::activation(true, module).into(), false);
@@ -764,6 +775,11 @@ fn cache_get<'c>(cache: &'c Cache, module: &str, parameter: &str) -> Option<&'c 
     cache.get(module)?.get(parameter).map(|e| &**e)
 }
 
+/// The error of a parameter whose value has neither been read nor pushed yet.
+pub(crate) fn no_value_yet() -> SecopError {
+    SecopError::new(ErrorClass::ReadFailed, "no value available yet")
+}
+
 /// The text of a data report; faster than through `Display`, and a JSON value cannot fail.
 pub(crate) fn report_text(report: &serde_json::Value) -> Report {
     serde_json::to_string(report).unwrap_or_default().into()
@@ -777,5 +793,40 @@ fn update_line(module: &str, parameter: &str, entry: &CacheEntry) -> String {
             let report = must_types::error_report(error, Some(*t));
             format!("error_update {module}:{parameter} {report}")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use must_types::DataInfo;
+
+    use super::*;
+    use crate::{Module, NodeBuilder, Parameter};
+
+    #[test]
+    fn activation_does_not_cache_a_missing_value() {
+        let double = DataInfo::from_json(&serde_json::json!({"type": "double"})).unwrap();
+        let module = Module::new("m", "x")
+            .interface_classes([])
+            .parameter(Parameter::new("p", double, "without value").cached())
+            .unwrap();
+        let node = NodeBuilder::new("x", "y")
+            .module(module)
+            .unwrap()
+            .build()
+            .unwrap();
+        let hub = Hub::new(Arc::clone(&node.model), "{}".into());
+        let (tx, mut lines) = mpsc::unbounded_channel();
+        let peer = SocketAddr::from(([127, 0, 0, 1], 1));
+        let id = hub.register(peer, tx, Arc::default(), CancellationToken::new());
+
+        hub.activate(id, None);
+        let line = lines.try_recv().unwrap().line;
+        assert!(
+            line.starts_with("error_update m:p [\"ReadFailed\","),
+            "{line}"
+        );
+        assert_eq!(&*lines.try_recv().unwrap().line, "active");
+        assert!(hub.cached("m", "p").is_none());
     }
 }
