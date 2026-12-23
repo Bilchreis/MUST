@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # Builds the benchmark programs against the current must and runs a suite (Linux).
 # usage: bench/run.sh [polling|stall|throughput|matrix|all]   (default: polling)
+# BENCH_LIB=<path of a libSHALLserver64.so> runs bench_host with that library instead of
+# the current one; bench_host itself stays the same.
 set -euo pipefail
 
 suite=${1:-polling}
@@ -13,16 +15,22 @@ port=21500
 echo "== building" >&2
 cargo build --quiet --release --manifest-path "$root/Cargo.toml" -p must-ffi
 cargo build --quiet --release --manifest-path "$root/Cargo.toml" -p must-server --example simple_node
-mkdir -p "$out/lib"
+mkdir -p "$out/lib" "$out/lib-selected"
 cp "$root/target/release/libmust_ffi.so" "$out/lib/libSHALLserver64.so"
+cp "${BENCH_LIB:-$out/lib/libSHALLserver64.so}" "$out/lib-selected/libSHALLserver64.so"
 cc -O2 -std=c99 -Wall -Wextra -I"$root/include" "$here/bench_host.c" \
-    -L"$out/lib" -lSHALLserver64 -Wl,-rpath,"$out/lib" -o "$out/bench_host"
+    -L"$out/lib" -lSHALLserver64 -o "$out/bench_host"
 cargo build --quiet --release --manifest-path "$here/loadgen/Cargo.toml" --target-dir "$out/loadgen"
 
 host="$out/bench_host"
 load="$out/loadgen/release/loadgen"
 node="$root/target/release/examples/simple_node"
 export MUST_TUI=0 MUST_LOG_DIR="$out/logs"
+# the library is chosen here, not when linking; missing functions show at the start
+export LD_LIBRARY_PATH="$out/lib-selected" LD_BIND_NOW=1
+echo "== bench_host $(sha256sum < "$host" | cut -c1-12) with ${BENCH_LIB:-the current library}" \
+    "$(sha256sum < "$out/lib-selected/libSHALLserver64.so" | cut -c1-12)," \
+    "loaded from $(ldd "$host" | sed -n 's/.*SHALLserver64.so => \([^ ]*\).*/\1/p')" >&2
 
 server=
 stop() {

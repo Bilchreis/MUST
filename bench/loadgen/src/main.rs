@@ -8,7 +8,13 @@
 //!     the REQUEST lines in turn; prints replies per second and latency percentiles
 //! loadgen sub ADDR CONNECTIONS SECONDS
 //!     CONNECTIONS clients send `activate` and count the lines they receive
+//! loadgen fanout ADDR SUBSCRIBERS PACED BURST
+//! loadgen stalled ADDR CLIENTS SECONDS
+//!     for `bench_host stream`, see `scale`; print JSON, and exit with 1 if the run does
+//!     not count
 //! ```
+
+mod scale;
 
 use std::collections::VecDeque;
 use std::process::exit;
@@ -16,13 +22,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: loadgen read ADDR CONNECTIONS IN_FLIGHT SECONDS REQUEST...\n       loadgen sub ADDR CONNECTIONS SECONDS"
+        "usage: loadgen read ADDR CONNECTIONS IN_FLIGHT SECONDS REQUEST...\n       loadgen sub ADDR CONNECTIONS SECONDS\n       loadgen fanout ADDR SUBSCRIBERS PACED BURST\n       loadgen stalled ADDR CLIENTS SECONDS"
     );
     exit(2)
 }
@@ -50,7 +57,42 @@ async fn main() {
             .await;
         }
         Some("sub") if args.len() == 5 => sub(addr, number(&args, 3), number(&args, 4)).await,
+        Some("fanout") if args.len() == 6 => {
+            let (subscribers, paced, burst) =
+                (number(&args, 3), number(&args, 4), number(&args, 5));
+            let workload = json!({
+                "name": "fanout", "subscribers": subscribers, "paced": paced, "burst": burst,
+            });
+            // the slowest rate that makes sense: 100/s
+            let planned = Duration::from_secs(u64::from(paced) / 100);
+            finish(
+                scale::report(
+                    workload,
+                    planned,
+                    scale::fanout(&addr, subscribers, paced, burst),
+                )
+                .await,
+            );
+        }
+        Some("stalled") if args.len() == 5 => {
+            let (clients, seconds) = (number(&args, 3), number(&args, 4));
+            let Ok(duration) = Duration::try_from_secs_f64(seconds) else {
+                usage()
+            };
+            let workload = json!({"name": "stalled", "clients": clients, "seconds": seconds});
+            finish(
+                scale::report(workload, duration, scale::stalled(&addr, clients, duration)).await,
+            );
+        }
         _ => usage(),
+    }
+}
+
+/// Prints a workload's report; ends the program with 1 if it does not count.
+fn finish((report, valid): (serde_json::Value, bool)) {
+    println!("{report}");
+    if !valid {
+        exit(1);
     }
 }
 
